@@ -365,3 +365,16 @@ TEST(Scan, ExclusiveSum2D_Dim3) {
     TEST_TEMP_FORMAT(form, 3)
 
 FOREACH_TEMP_FORMAT(TEST_TEMP_FORMATS)
+
+TEST(Scan, ExclusiveFirstDimBatched) {
+    // Fewer columns than a work group has rows, batched along dim 2
+    const float h_in[12] = {2.25f, -2.25f, 2.25f, -2.25f, 2.25f, -2.25f,
+                            2.25f, -2.25f, 2.25f, -2.25f, 2.25f, -2.25f};
+    af::array in(af::dim4(4, 1, 3), h_in);
+
+    std::vector<float> gold = {1.f, 2.25f, -5.0625f, -11.390625f,
+                               1.f, 2.25f, -5.0625f, -11.390625f,
+                               1.f, 2.25f, -5.0625f, -11.390625f};
+    ASSERT_VEC_ARRAY_EQ(gold, af::dim4(4, 1, 3),
+                        af::scan(in, 0, AF_BINARY_MUL, false));
+}

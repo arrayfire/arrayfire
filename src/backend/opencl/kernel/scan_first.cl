@@ -66,7 +66,7 @@ kernel void scanFirst(global To *oData, KParam oInfo, global To *tData,
         val = binOp(val, l_tmp[lidy]);
         if (INCLUSIVE_SCAN != 0) {
             if (cond) { oData[id] = val; }
-        } else {
+        } else if (cond_yzw) {
             if (id == (oInfo.dims[0] - 1)) {
                 oData[0] = init_val;
             } else if (id < (oInfo.dims[0] - 1)) {
