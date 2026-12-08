@@ -8,6 +8,7 @@
  ********************************************************/
 
 #include <Array.hpp>
+#include <common/moddims.hpp>
 #include <copy.hpp>
 #include <err_cpu.hpp>
 #include <platform.hpp>
@@ -34,7 +35,8 @@ Array<T> setUnique(const Array<T> &in, const bool is_sorted) {
     if (is_sorted) {
         out = copyArray<T>(in);
     } else {
-        out = sort<T>(in, 0, true);
+        // Sort as a column so that row vectors are sorted too
+        out = sort<T>(common::flat(in), 0, true);
     }
 
     // Need to sync old jobs since we need to

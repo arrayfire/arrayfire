@@ -301,3 +301,19 @@ TEST(Set, SNIPPET_setIntersectSimple) {
     dim4 gold_dim(1, 1, 1, 1);
     ASSERT_VEC_ARRAY_EQ(intersect_gold, gold_dim, setA_B);
 }
+
+TEST(Set, RowVector) {
+    float h_setA[5] = {3, 1, 2, 1, 3};
+    float h_setB[4] = {2, 5, 3, 2};
+    af::array setA(1, 5, h_setA);
+    af::array setB(1, 4, h_setB);
+
+    vector<float> unique_gold = {1, 2, 3};
+    ASSERT_VEC_ARRAY_EQ(unique_gold, dim4(3), setUnique(setA));
+
+    vector<float> intersect_gold = {2, 3};
+    ASSERT_VEC_ARRAY_EQ(intersect_gold, dim4(2), setIntersect(setA, setB));
+
+    vector<float> union_gold = {1, 2, 3, 5};
+    ASSERT_VEC_ARRAY_EQ(union_gold, dim4(4), setUnion(setA, setB));
+}
