@@ -113,7 +113,7 @@ void gemm(Array<To> &out, af_mat_prop optLhs, af_mat_prop optRhs,
         dim_t oOffset = out.getOffset() + z * oStrides[2] + w * oStrides[3];
 
         cl::Event event;
-        if (rDims[bColDim] == 1) {
+        if (rDims[bColDim] == 1 && rOpts != OPENCL_BLAS_CONJ_TRANS) {
             dim_t incr = (optRhs == AF_MAT_NONE) ? rStrides[0] : rStrides[1];
             gpu_blas_gemv_func<Ti> gemv;
             OPENCL_BLAS_CHECK(gemv(lOpts, lDims[0], lDims[1], *alpha,

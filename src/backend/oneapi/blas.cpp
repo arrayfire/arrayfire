@@ -120,7 +120,8 @@ void gemm(Array<To> &out, af_mat_prop optLhs, af_mat_prop optRhs,
     const dim4 oStrides  = out.strides();
 
     if (oDims.ndims() <= 2) {  // if non-batched
-        if (rhs.dims()[bColDim] == 1) {
+        if (rhs.dims()[bColDim] == 1 &&
+            rOpts != oneapi::mkl::transpose::conjtrans) {
             if constexpr (std::is_same_v<Ti, arrayfire::common::half>) {
                 // currently no half support for gemv, use gemm instead
                 gemmDispatch<Ti>(getQueue(), lOpts, rOpts, M, N, K, alpha, lhs,

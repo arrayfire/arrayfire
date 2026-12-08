@@ -253,7 +253,7 @@ void gemm(Array<To> &out, af_mat_prop optLhs, af_mat_prop optRhs,
         dim4 oStrides = output.strides();
 
         if (output.dims().ndims() <= 2) {
-            if (right.dims()[bColDim] == 1) {
+            if (right.dims()[bColDim] == 1 && rOpts != CblasConjTrans) {
                 dim_t incr =
                     (optRhs == AF_MAT_NONE) ? rStrides[0] : rStrides[1];
                 gemv_func<Ti>()(
@@ -310,7 +310,7 @@ void gemm(Array<To> &out, af_mat_prop optLhs, af_mat_prop optRhs,
                                   optrs.data(), &ldc, 1, &batchSize);
 #else
             for (int n = 0; n < batchSize; n++) {
-                if (rDims[bColDim] == 1) {
+                if (rDims[bColDim] == 1 && rOpts != CblasConjTrans) {
                     dim_t incr =
                         (optRhs == AF_MAT_NONE) ? rStrides[0] : rStrides[1];
                     gemv_func<Ti>()(CblasColMajor, lOpts, lDims[0], lDims[1],
