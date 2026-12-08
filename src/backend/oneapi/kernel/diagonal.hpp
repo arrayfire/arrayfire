@@ -119,8 +119,9 @@ class diagExtractKernel {
             return;
         }
 
-        int i_off = (num_ > 0) ? (num_ * iInfo_.strides[1] + idx)
-                               : (idx - num_) + iInfo_.offset;
+        int i_off =
+            iInfo_.offset +
+            ((num_ > 0) ? (num_ * iInfo_.strides[1] + idx) : (idx - num_));
 
         const T *iptr = iData_.get_pointer();
         iptr += idz * iInfo_.strides[2] + idw * iInfo_.strides[3] + i_off;

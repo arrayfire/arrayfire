@@ -142,6 +142,54 @@ TYPED_TEST(Diagonal, ExtractRect) {
     } catch (const exception& ex) { FAIL() << ex.what(); }
 }
 
+TEST(Diagonal, ExtractRectOffset) {
+    static const int rows = 3, cols = 5;
+    vector<float> input(rows * cols);
+    for (int i = 0; i < rows * cols; i++) { input[i] = i + 1; }
+    array data(rows, cols, &input.front());
+
+    for (int num = -rows - 1; num <= cols + 1; num++) {
+        vector<float> gold;
+        for (int i = 0; i < rows; i++) {
+            int j = i + num;
+            if (j >= 0 && j < cols) { gold.push_back(input[j * rows + i]); }
+        }
+
+        array out = diag(data, num);
+        ASSERT_EQ(gold.size(), out.elements()) << "offset " << num;
+        if (gold.empty()) { continue; }
+
+        vector<float> h_out(out.elements());
+        out.host(&h_out.front());
+        ASSERT_EQ(gold, h_out) << "offset " << num;
+    }
+}
+
+TEST(Diagonal, ExtractSubArrayOffset) {
+    static const int rows = 5, cols = 6;
+    vector<float> input(rows * cols);
+    for (int i = 0; i < rows * cols; i++) { input[i] = i + 1; }
+    array data(rows, cols, &input.front());
+    array sub = data(seq(1, 3), seq(1, 4));
+
+    for (int num = -2; num <= 3; num++) {
+        vector<float> gold;
+        for (int i = 0; i < 3; i++) {
+            int j = i + num;
+            if (j >= 0 && j < 4) {
+                gold.push_back(input[(j + 1) * rows + i + 1]);
+            }
+        }
+
+        array out = diag(sub, num);
+        ASSERT_EQ(gold.size(), out.elements()) << "offset " << num;
+
+        vector<float> h_out(out.elements());
+        out.host(&h_out.front());
+        ASSERT_EQ(gold, h_out) << "offset " << num;
+    }
+}
+
 TEST(Diagonal, ExtractGFOR) {
     dim4 dims = dim4(100, 100, 3);
     array A   = round(100 * randu(dims));
