@@ -128,7 +128,7 @@ class ireduceDimKernelSMEM {
         compute_t<T> out_val = common::Binary<compute_t<T>, op>::init();
         uint out_idx         = id_dim_in;
 
-        uint lim = rlenptr ? *rlenptr : iInfo_.dims[0];
+        uint lim = rlenptr ? *rlenptr : iInfo_.dims[dim];
         lim      = is_first ? sycl::min((uint)iInfo_.dims[dim], lim) : lim;
 
         bool within_ragged_bounds =
