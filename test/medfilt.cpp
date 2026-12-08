@@ -407,8 +407,7 @@ TEST(MedianFilter1d, Columns) {
     array input(4, 2, h_in);
 
     vector<float> zero_gold = {3, 3, 6, 1, 4, 4, 7, 2};
-    ASSERT_VEC_ARRAY_EQ(zero_gold, dim4(4, 2),
-                        medfilt1(input, 3, AF_PAD_ZERO));
+    ASSERT_VEC_ARRAY_EQ(zero_gold, dim4(4, 2), medfilt1(input, 3, AF_PAD_ZERO));
 
     vector<float> sym_gold = {8, 3, 6, 1, 9, 4, 7, 2};
     ASSERT_VEC_ARRAY_EQ(sym_gold, dim4(4, 2), medfilt1(input, 3, AF_PAD_SYM));
