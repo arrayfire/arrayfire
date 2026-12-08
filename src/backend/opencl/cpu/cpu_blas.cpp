@@ -220,7 +220,7 @@ void gemm(Array<T> &out, af_mat_prop optLhs, af_mat_prop optRhs, const T *alpha,
         BT *optr  = reinterpret_cast<BT *>(oPtr.get() + z * oStrides[2] +
                                           w * oStrides[3]);
 
-        if (rDims[bColDim] == 1) {
+        if (rDims[bColDim] == 1 && rOpts != CblasConjTrans) {
             dim_t incr = (rOpts == CblasNoTrans) ? rStrides[0] : rStrides[1];
             gemv_func<T>()(CblasColMajor, lOpts, lDims[0], lDims[1],
                            getOneScalar<T>(alpha), lptr, lStrides[1], rptr,

@@ -829,3 +829,30 @@ TEST(MatrixMultiply, SameInput) {
     array out = matmul(a, a);
     ASSERT_VEC_ARRAY_NEAR(hgold, dim4(dim, dim), out, 1e-4);
 }
+
+TEST(MatrixMultiply, ConjTransposeRowVector) {
+    const int rows = 4, cols = 3;
+    vector<cfloat> h_lhs(rows * cols);
+    vector<cfloat> h_rhs(cols);
+    for (int i = 0; i < rows * cols; i++) {
+        h_lhs[i] = cfloat(0.25f * i, 1.f - 0.5f * i);
+    }
+    for (int i = 0; i < cols; i++) { h_rhs[i] = cfloat(1.f + i, 2.f - i); }
+
+    vector<cfloat> gold(rows);
+    for (int i = 0; i < rows; i++) {
+        float re = 0, im = 0;
+        for (int k = 0; k < cols; k++) {
+            const cfloat l = h_lhs[k * rows + i];
+            const cfloat r = h_rhs[k];
+            re += l.real * r.real + l.imag * r.imag;
+            im += l.imag * r.real - l.real * r.imag;
+        }
+        gold[i] = cfloat(re, im);
+    }
+
+    array lhs(rows, cols, &h_lhs.front());
+    array rhs(1, cols, &h_rhs.front());
+    array out = matmul(lhs, rhs, AF_MAT_NONE, AF_MAT_CTRANS);
+    ASSERT_VEC_ARRAY_NEAR(gold, dim4(rows), out, 1e-5);
+}
