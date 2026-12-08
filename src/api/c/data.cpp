@@ -318,6 +318,11 @@ af_err af_diag_extract(af_array *out, const af_array in, const int num) {
 
         DIM_ASSERT(1, in_info.ndims() >= 2);
 
+        // A diagonal that lies outside the matrix has no elements
+        if (num >= in_info.dims()[1] || -num >= in_info.dims()[0]) {
+            return af_create_handle(out, 0, nullptr, type);
+        }
+
         af_array result = nullptr;
         switch (type) {
             case f32: result = diagExtract<float>(in, num); break;
