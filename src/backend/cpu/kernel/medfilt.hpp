@@ -35,6 +35,7 @@ void medfilt1(Param<T> out, CParam<T> in, dim_t w_wid) {
 
         for (int b2 = 0; b2 < (int)dims[2]; b2++) {
             for (int col = 0; col < (int)dims[1]; col++) {
+                int icol_off = col * istrides[1];
                 int ocol_off = col * ostrides[1];
 
                 for (int row = 0; row < (int)dims[0]; row++) {
@@ -44,7 +45,7 @@ void medfilt1(Param<T> out, CParam<T> in, dim_t w_wid) {
                         int im_roff;
                         switch (Pad) {
                             case AF_PAD_ZERO:
-                                im_roff = im_row * istrides[0];
+                                im_roff = icol_off + im_row * istrides[0];
                                 if (im_row < 0 || im_row >= (int)dims[0])
                                     wind_vals.push_back(0);
                                 else
@@ -57,7 +58,7 @@ void medfilt1(Param<T> out, CParam<T> in, dim_t w_wid) {
                                     im_row = 2 * ((int)dims[0] - 1) - im_row;
                                 }
 
-                                im_roff = im_row * istrides[0];
+                                im_roff = icol_off + im_row * istrides[0];
                                 wind_vals.push_back(in_ptr[im_roff]);
                             } break;
                             default:

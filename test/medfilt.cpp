@@ -401,6 +401,18 @@ TEST(MedianFilter1d, CPP) {
     }
 }
 
+TEST(MedianFilter1d, Columns) {
+    UNSUPPORTED_BACKEND(AF_BACKEND_ONEAPI);
+    float h_in[8] = {3, 8, 1, 6, 4, 9, 2, 7};
+    array input(4, 2, h_in);
+
+    vector<float> zero_gold = {3, 3, 6, 1, 4, 4, 7, 2};
+    ASSERT_VEC_ARRAY_EQ(zero_gold, dim4(4, 2), medfilt1(input, 3, AF_PAD_ZERO));
+
+    vector<float> sym_gold = {8, 3, 6, 1, 9, 4, 7, 2};
+    ASSERT_VEC_ARRAY_EQ(sym_gold, dim4(4, 2), medfilt1(input, 3, AF_PAD_SYM));
+}
+
 TEST(MedianFilter, Docs) {
     UNSUPPORTED_BACKEND(AF_BACKEND_ONEAPI);
     float input[] = {1.0000,  2.0000,  3.0000,  4.0000,  5.0000,  6.0000,
