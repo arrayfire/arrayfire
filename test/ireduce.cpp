@@ -554,3 +554,22 @@ TEST(IndexedReduce, reduce_jit_array) {
     ASSERT_EQ(val, gold_val);
     ASSERT_EQ(idx, gold_idx);
 }
+
+TEST(IndexedReduce, MaxMinWideMatrixDim1) {
+    // More columns than rows, with the extrema past column rows - 1
+    const float h_in[15] = {1, 2, 3, 9, 1, 4, 0, 3, 2, 2, 8, 5, 5, 0, 7};
+    array in(3, 5, h_in);
+
+    array val, idx;
+    max(val, idx, in, 1);
+    vector<float> max_gold   = {9, 8, 7};
+    vector<unsigned> max_idx = {1, 3, 4};
+    ASSERT_VEC_ARRAY_EQ(max_gold, af::dim4(3), val);
+    ASSERT_VEC_ARRAY_EQ(max_idx, af::dim4(3), idx);
+
+    min(val, idx, in, 1);
+    vector<float> min_gold   = {0, 0, 2};
+    vector<unsigned> min_idx = {2, 4, 2};
+    ASSERT_VEC_ARRAY_EQ(min_gold, af::dim4(3), val);
+    ASSERT_VEC_ARRAY_EQ(min_idx, af::dim4(3), idx);
+}
