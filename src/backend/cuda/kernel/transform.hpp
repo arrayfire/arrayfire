@@ -16,9 +16,9 @@
 #include <nvrtc_kernel_headers/transform_cuh.hpp>
 #include <af/defines.h>
 
+#include <platform.hpp>
 #include <algorithm>
 #include <mutex>
-#include <platform.hpp>
 
 namespace arrayfire {
 namespace cuda {

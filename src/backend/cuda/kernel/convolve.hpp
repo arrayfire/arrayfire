@@ -20,8 +20,8 @@
 #include <nvrtc_kernel_headers/convolve_separable_cuh.hpp>
 #include <traits.hpp>
 
-#include <mutex>
 #include <platform.hpp>
+#include <mutex>
 
 namespace arrayfire {
 namespace cuda {

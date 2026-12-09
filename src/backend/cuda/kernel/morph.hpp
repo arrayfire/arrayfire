@@ -13,9 +13,9 @@
 #include <debug_cuda.hpp>
 #include <nvrtc_kernel_headers/morph_cuh.hpp>
 
+#include <platform.hpp>
 #include <limits>
 #include <mutex>
-#include <platform.hpp>
 
 namespace arrayfire {
 namespace cuda {
