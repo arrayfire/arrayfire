@@ -64,7 +64,6 @@ class DeviceManager {
 #ifdef AF_WITH_GRAPHICS
     friend arrayfire::common::ForgeManager& forgeManager();
 
-
     friend GraphicsResourceManager& interopManager();
 #endif
 

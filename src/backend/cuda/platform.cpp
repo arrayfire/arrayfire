@@ -15,7 +15,6 @@
 #include <cudnn.hpp>
 #include <cudnnModule.hpp>
 
-
 #include <GraphicsResourceManager.hpp>
 #endif
 #include <build_version.hpp>

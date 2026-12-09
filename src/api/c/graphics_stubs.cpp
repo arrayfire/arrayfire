@@ -14,12 +14,12 @@
 #include <common/err_common.hpp>
 #include <af/graphics.h>
 
-#define AF_GRAPHICS_NOT_CONFIGURED()                                        \
-    AF_RETURN_ERROR(                                                     \
+#define AF_GRAPHICS_NOT_CONFIGURED()                                      \
+    AF_RETURN_ERROR(                                                      \
         "ArrayFire compiled without graphics support (AF_WITH_GRAPHICS)", \
         AF_ERR_NOT_CONFIGURED)
 
-af_err af_create_window(af_window *, const int, const int, const char* const) {
+af_err af_create_window(af_window*, const int, const int, const char* const) {
     AF_GRAPHICS_NOT_CONFIGURED();
 }
 
@@ -72,8 +72,8 @@ af_err af_draw_scatter3(const af_window, const af_array, const af_marker_type,
     AF_GRAPHICS_NOT_CONFIGURED();
 }
 
-af_err af_draw_scatter_nd(const af_window, const af_array,
-                          const af_marker_type, const af_cell* const) {
+af_err af_draw_scatter_nd(const af_window, const af_array, const af_marker_type,
+                          const af_cell* const) {
     AF_GRAPHICS_NOT_CONFIGURED();
 }
 
@@ -88,8 +88,8 @@ af_err af_draw_scatter_3d(const af_window, const af_array, const af_array,
     AF_GRAPHICS_NOT_CONFIGURED();
 }
 
-af_err af_draw_hist(const af_window, const af_array, const double,
-                    const double, const af_cell* const) {
+af_err af_draw_hist(const af_window, const af_array, const double, const double,
+                    const af_cell* const) {
     AF_GRAPHICS_NOT_CONFIGURED();
 }
 
@@ -98,20 +98,19 @@ af_err af_draw_surface(const af_window, const af_array, const af_array,
     AF_GRAPHICS_NOT_CONFIGURED();
 }
 
-af_err af_draw_vector_field_nd(const af_window, const af_array,
-                               const af_array, const af_cell* const) {
-    AF_GRAPHICS_NOT_CONFIGURED();
-}
-
-af_err af_draw_vector_field_3d(const af_window, const af_array,
-                               const af_array, const af_array, const af_array,
-                               const af_array, const af_array,
+af_err af_draw_vector_field_nd(const af_window, const af_array, const af_array,
                                const af_cell* const) {
     AF_GRAPHICS_NOT_CONFIGURED();
 }
 
-af_err af_draw_vector_field_2d(const af_window, const af_array,
+af_err af_draw_vector_field_3d(const af_window, const af_array, const af_array,
                                const af_array, const af_array, const af_array,
+                               const af_array, const af_cell* const) {
+    AF_GRAPHICS_NOT_CONFIGURED();
+}
+
+af_err af_draw_vector_field_2d(const af_window, const af_array, const af_array,
+                               const af_array, const af_array,
                                const af_cell* const) {
     AF_GRAPHICS_NOT_CONFIGURED();
 }
@@ -133,28 +132,25 @@ af_err af_set_axes_limits_2d(const af_window, const float, const float,
 }
 
 af_err af_set_axes_limits_3d(const af_window, const float, const float,
-                             const float, const float, const float,
-                             const float, const bool, const af_cell* const) {
+                             const float, const float, const float, const float,
+                             const bool, const af_cell* const) {
     AF_GRAPHICS_NOT_CONFIGURED();
 }
 
-af_err af_set_axes_titles(const af_window, const char * const,
-                          const char * const, const char * const,
-                          const af_cell* const) {
+af_err af_set_axes_titles(const af_window, const char* const, const char* const,
+                          const char* const, const af_cell* const) {
     AF_GRAPHICS_NOT_CONFIGURED();
 }
 
-af_err af_set_axes_label_format(const af_window, const char *const,
-                                const char *const, const char *const,
-                                const af_cell *const) {
+af_err af_set_axes_label_format(const af_window, const char* const,
+                                const char* const, const char* const,
+                                const af_cell* const) {
     AF_GRAPHICS_NOT_CONFIGURED();
 }
 
-af_err af_show(const af_window) {
-    AF_GRAPHICS_NOT_CONFIGURED();
-}
+af_err af_show(const af_window) { AF_GRAPHICS_NOT_CONFIGURED(); }
 
-af_err af_is_window_closed(bool *, const af_window) {
+af_err af_is_window_closed(bool*, const af_window) {
     AF_GRAPHICS_NOT_CONFIGURED();
 }
 
@@ -162,6 +158,4 @@ af_err af_set_visibility(const af_window, const bool) {
     AF_GRAPHICS_NOT_CONFIGURED();
 }
 
-af_err af_destroy_window(const af_window) {
-    AF_GRAPHICS_NOT_CONFIGURED();
-}
+af_err af_destroy_window(const af_window) { AF_GRAPHICS_NOT_CONFIGURED(); }

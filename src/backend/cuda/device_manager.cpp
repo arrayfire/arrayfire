@@ -12,7 +12,6 @@
 #if defined(OS_WIN)
 #include <windows.h>
 
-
 #include <GraphicsResourceManager.hpp>
 #endif
 #include <build_version.hpp>

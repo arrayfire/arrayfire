@@ -12,7 +12,6 @@
 #ifdef AF_WITH_GRAPHICS
 #include <common/graphics_common.hpp>
 
-
 #include <GraphicsResourceManager.hpp>
 #endif
 #include <blas.hpp>
