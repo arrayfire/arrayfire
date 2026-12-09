@@ -814,8 +814,8 @@ TEST(Gemv, HalfRandomMatchesFloat_ISSUE_3674) {
     SUPPORTED_TYPE_CHECK(half_float::half);
 
     const int rows = 33, cols = 47;
-    array a = randu(rows, cols, f32) - 0.5f;
-    array b = randu(cols, 1, f32) - 0.5f;
+    array a    = randu(rows, cols, f32) - 0.5f;
+    array b    = randu(cols, 1, f32) - 0.5f;
     array gold = matmul(a, b);
 
     array a16 = a.as(f16);
