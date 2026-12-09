@@ -305,8 +305,7 @@ TEST(Sparse, HostOfSparseReturnsDense_ISSUE_3703) {
     array values  = af::constant(1.0, rows, f64);
     array row_ptr = af::iota(dim4(rows + 1), dim4(1), s32);
     array col_idx = af::constant(0, rows, s32);
-    array sp      = af::sparse(rows, cols, values, row_ptr, col_idx,
-                               AF_STORAGE_CSR);
+    array sp = af::sparse(rows, cols, values, row_ptr, col_idx, AF_STORAGE_CSR);
     ASSERT_TRUE(sp.issparse());
 
     // One non-zero per row, all in column 0
@@ -348,9 +347,9 @@ TEST(Sparse, HostOfSparseMatchesDenseForEveryStorage_ISSUE_3703) {
     array csrT = af::sparse(dense.T(), AF_STORAGE_CSR);
     // For CSC the rowIdx argument holds the nnz row indices and the colIdx
     // argument holds the cols + 1 column pointers
-    array csc  = af::sparse(rows, cols, sparseGetValues(csrT),
-                            sparseGetColIdx(csrT), sparseGetRowIdx(csrT),
-                            AF_STORAGE_CSC);
+    array csc =
+        af::sparse(rows, cols, sparseGetValues(csrT), sparseGetColIdx(csrT),
+                   sparseGetRowIdx(csrT), AF_STORAGE_CSC);
     ASSERT_TRUE(csc.issparse());
     vector<float> gotCsc(rows * cols, -1.f);
     ASSERT_THROW(csc.host(gotCsc.data()), af::exception);
