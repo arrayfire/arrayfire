@@ -13,6 +13,9 @@
 #include <common/Transform.hpp>
 #include <common/half.hpp>
 
+#include <cmath>
+#include <complex>
+
 namespace arrayfire {
 namespace cpu {
 namespace kernel {
@@ -233,6 +236,12 @@ struct reduce_all<af_add_t, Ti, To> {
                         compute_t<To> t = out_val + y;
                         correction      = (t - out_val) - y;
                         out_val         = t;
+                        // Keep overflow and infinite inputs from poisoning
+                        // later additions with inf - inf
+                        if (!std::isfinite(std::real(correction)) ||
+                            !std::isfinite(std::imag(correction))) {
+                            correction = compute_t<To>(0);
+                        }
                     }
                 }
             }
