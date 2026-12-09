@@ -161,8 +161,8 @@ void evalMultiple(std::vector<Param<T>> arrays,
         // unevaluated when this counted in int (#3571)
         const dim_t num = arrays[0].dims().elements();
         for (dim_t i = 0; i < num; i += jit::VECTOR_LENGTH) {
-            int lim = static_cast<int>(
-                std::min<dim_t>(jit::VECTOR_LENGTH, num - i));
+            int lim =
+                static_cast<int>(std::min<dim_t>(jit::VECTOR_LENGTH, num - i));
             for (int n = 0; n < num_nodes; n++) {
                 node_clones[n]->calc(i, lim);
             }
