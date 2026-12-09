@@ -18,6 +18,7 @@
 #include <cmath>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -2535,3 +2536,37 @@ TEST(Reduce, SNIPPET_algorithm_func_sum) {
     TEMP_FORMAT_TESTS_allTestByKey(form, anyTrueByKey);
 
 FOREACH_TEMP_FORMAT(TEMP_FORMATS_TESTS)
+
+// A single-precision sum of 1e8 ones stops at 2^24 when accumulated in one
+// pass without compensation (#3571). The result must be exact.
+TEST(Reduce, SumOfManyOnesIsExact_ISSUE_3571) {
+    const dim_t n = 100000000;
+    array ones    = constant(1.f, n);
+    ASSERT_EQ((float)n, af::sum<float>(ones));
+    ASSERT_EQ((double)n, af::sum<double>(ones));
+    ASSERT_NEAR(std::sqrt((double)n), af::norm(ones), 1e-3);
+}
+
+// The correction term must not turn an infinite or overflowed sum into NaN.
+template<typename T>
+void checkNonFiniteSumAll() {
+    SUPPORTED_TYPE_CHECK(T);
+    using Base         = typename af::dtype_traits<T>::base_type;
+    const Base inf     = std::numeric_limits<Base>::infinity();
+    const Base maximum = std::numeric_limits<Base>::max();
+
+    for (Base sign : {Base(1), Base(-1)}) {
+        const T infinite[] = {T(sign * inf), T(1), T(1)};
+        EXPECT_EQ(T(sign * inf), af::sum<T>(array(3, infinite)));
+
+        const T overflow[] = {T(sign * maximum), T(sign * maximum), T(1)};
+        EXPECT_EQ(T(sign * inf), af::sum<T>(array(3, overflow)));
+    }
+}
+
+TEST(Reduce, SumAllKeepsInfiniteAndOverflowedValues) {
+    checkNonFiniteSumAll<float>();
+    checkNonFiniteSumAll<double>();
+    checkNonFiniteSumAll<cfloat>();
+    checkNonFiniteSumAll<cdouble>();
+}
