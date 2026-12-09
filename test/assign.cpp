@@ -1047,17 +1047,19 @@ TEST(Assign, IntoStridedView_ISSUE_3534) {
     a(0, 0) = 1234;
     ASSERT_EQ(1234.f, a.scalar<float>());
 
-    array b       = af::range(dim4(5, 5));
-    b             = b.rows(1, 3);
-    b(span, 2)    = constant(-1, 3, 1);
+    array b    = af::range(dim4(5, 5));
+    b          = b.rows(1, 3);
+    b(span, 2) = constant(-1, 3, 1);
     vector<float> h(b.elements());
     b.host(h.data());
-    for (int i = 0; i < 3; i++) { ASSERT_EQ(-1.f, h[i + 2 * 3]) << "row " << i; }
+    for (int i = 0; i < 3; i++) {
+        ASSERT_EQ(-1.f, h[i + 2 * 3]) << "row " << i;
+    }
     ASSERT_EQ(1.f, h[0]);
 
-    array c = af::range(dim4(5, 5));
-    c       = c.rows(0, 3);
-    array idx = af::seq(0, 1);
+    array c           = af::range(dim4(5, 5));
+    c                 = c.rows(0, 3);
+    array idx         = af::seq(0, 1);
     c(idx.as(s32), 0) = constant(7, 2, 1);
     ASSERT_EQ(7.f, c.scalar<float>());
 }
