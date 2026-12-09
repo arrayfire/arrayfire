@@ -406,7 +406,7 @@ TEST(ImageIO, SaveNonFloatTypes_ISSUE_3544) {
     const af::dtype types[] = {u8, u16, s32, u32, f64, s16};
     for (af::dtype ty : types) {
         if (ty == f64 && !af::isDoubleAvailable(af::getDevice())) { continue; }
-        array input = reference.as(ty);
+        array input           = reference.as(ty);
         std::string imagename = "SaveType" + std::to_string(int(ty)) + "_" +
                                 getTestName() + "_" + getBackendName(true) +
                                 ".png";
@@ -416,7 +416,7 @@ TEST(ImageIO, SaveNonFloatTypes_ISSUE_3544) {
 
         // grayscale, through the in-memory path
         array gray = reference(span, span, 0).as(ty);
-        void *mem  = saveImageMem(gray, AF_FIF_PNG);
+        void* mem  = saveImageMem(gray, AF_FIF_PNG);
         array back = loadImageMem(mem);
         deleteImageMem(mem);
         ASSERT_ARRAYS_EQ(reference(span, span, 0), back) << "type " << int(ty);

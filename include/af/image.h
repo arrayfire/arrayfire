@@ -74,14 +74,16 @@ AFAPI array loadImageMem(const void *ptr);
     \param[in] in is the arrayfire array to be saved as an image. Any real
                type is accepted; values are expected in [0, 255], and an
                array whose maximum is at most 1 is scaled by 255
-    \param[in] format is the type of image to create in memory. The enum borrows from
-    the FREE_IMAGE_FORMAT enum of FreeImage. Other values not included in imageFormat
-    but included in FREE_IMAGE_FORMAT can also be passed to this function.
+    \param[in] format is the type of image to create in memory. The enum borrows
+   from the FREE_IMAGE_FORMAT enum of FreeImage. Other values not included in
+   imageFormat but included in FREE_IMAGE_FORMAT can also be passed to this
+   function.
 
-    \return a void* pointer which is a type cast of the FreeImage type FIMEMORY* pointer.
+    \return a void* pointer which is a type cast of the FreeImage type FIMEMORY*
+   pointer.
 
-    \note Ensure that \ref deleteImageMem is called on this pointer. Otherwise there will
-    be memory leaks
+    \note Ensure that \ref deleteImageMem is called on this pointer. Otherwise
+   there will be memory leaks
 
     \ingroup imagemem_func_save
 */
@@ -943,10 +945,10 @@ extern "C" {
         \param[in] in is the arrayfire array to be saved as an image. Any real
                type is accepted; values are expected in [0, 255], and an
                array whose maximum is at most 1 is scaled by 255
-        \param[in] format is the type of image to create in memory. The enum borrows from
-        the FREE_IMAGE_FORMAT enum of FreeImage. Other values not included in af_image_format
-        but included in FREE_IMAGE_FORMAT can also be passed to this function.
-        \return     \ref AF_SUCCESS if successful.
+        \param[in] format is the type of image to create in memory. The enum
+       borrows from the FREE_IMAGE_FORMAT enum of FreeImage. Other values not
+       included in af_image_format but included in FREE_IMAGE_FORMAT can also be
+       passed to this function. \return     \ref AF_SUCCESS if successful.
 
         \ingroup imagemem_func_save
     */
