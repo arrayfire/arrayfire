@@ -229,7 +229,7 @@ TEST(Harris, NonSquareImage) {
     const int shapes[2][2] = {{64, 512}, {512, 64}};
     for (const auto &shape : shapes) {
         const int rows = shape[0], cols = shape[1];
-        array img = af::constant(0, rows, cols, f32);
+        array img        = af::constant(0, rows, cols, f32);
         unsigned squares = 0;
         for (int c0 = 16; c0 + 16 < cols; c0 += 64) {
             img(af::seq(rows / 2 - 8, rows / 2 + 8), af::seq(c0, c0 + 16)) =
