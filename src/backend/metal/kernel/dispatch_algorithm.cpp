@@ -1692,13 +1692,21 @@ void launchMetalSeparableConvolve(
     encoder->setComputePipelineState(pipeline);
 
     SeparableConvolveParams p{};
+    // Both passes consume a one-dimensional sequence, regardless of which
+    // axis stores the filter vector (Canny uses a 1-by-N row filter).
+    auto setFilter = [&](const af::dim4& dims, const af::dim4& strides) {
+        p.filterDims[0] = dims.elements();
+        p.filterStrides[0] = strides[0];
+        for (int d = 1; d < 4; ++d) {
+            if (dims[d] > 1) p.filterStrides[0] = strides[d];
+        }
+    };
+    setFilter(columnFilterDims, columnFilterStrides);
     for (int i = 0; i < 4; ++i) {
-        p.outputDims[i]    = static_cast<uint64_t>(tempDims[i]);
-        p.outputStrides[i] = static_cast<uint64_t>(tempStrides[i]);
-        p.signalDims[i]    = static_cast<uint64_t>(signalDims[i]);
-        p.signalStrides[i] = static_cast<uint64_t>(signalStrides[i]);
-        p.filterDims[i]    = static_cast<uint64_t>(columnFilterDims[i]);
-        p.filterStrides[i] = static_cast<uint64_t>(columnFilterStrides[i]);
+        p.outputDims[i]    = tempDims[i];
+        p.outputStrides[i] = tempStrides[i];
+        p.signalDims[i]    = signalDims[i];
+        p.signalStrides[i] = signalStrides[i];
     }
     p.convDim = 0;
     p.expand  = expand;
@@ -1713,31 +1721,14 @@ void launchMetalSeparableConvolve(
         MTL::Size(width, 1, 1));
     encoder->memoryBarrier(MTL::BarrierScopeBuffers);
 
-    p.outputDims[0]    = static_cast<uint64_t>(outputDims[0]);
-    p.outputDims[1]    = static_cast<uint64_t>(outputDims[1]);
-    p.outputDims[2]    = static_cast<uint64_t>(outputDims[2]);
-    p.outputDims[3]    = static_cast<uint64_t>(outputDims[3]);
-    p.outputStrides[0] = static_cast<uint64_t>(outputStrides[0]);
-    p.outputStrides[1] = static_cast<uint64_t>(outputStrides[1]);
-    p.outputStrides[2] = static_cast<uint64_t>(outputStrides[2]);
-    p.outputStrides[3] = static_cast<uint64_t>(outputStrides[3]);
-    p.signalDims[0]    = static_cast<uint64_t>(tempDims[0]);
-    p.signalDims[1]    = static_cast<uint64_t>(tempDims[1]);
-    p.signalDims[2]    = static_cast<uint64_t>(tempDims[2]);
-    p.signalDims[3]    = static_cast<uint64_t>(tempDims[3]);
-    p.signalStrides[0] = static_cast<uint64_t>(tempStrides[0]);
-    p.signalStrides[1] = static_cast<uint64_t>(tempStrides[1]);
-    p.signalStrides[2] = static_cast<uint64_t>(tempStrides[2]);
-    p.signalStrides[3] = static_cast<uint64_t>(tempStrides[3]);
-    p.filterDims[0]    = static_cast<uint64_t>(rowFilterDims[0]);
-    p.filterDims[1]    = static_cast<uint64_t>(rowFilterDims[1]);
-    p.filterDims[2]    = static_cast<uint64_t>(rowFilterDims[2]);
-    p.filterDims[3]    = static_cast<uint64_t>(rowFilterDims[3]);
-    p.filterStrides[0] = static_cast<uint64_t>(rowFilterStrides[0]);
-    p.filterStrides[1] = static_cast<uint64_t>(rowFilterStrides[1]);
-    p.filterStrides[2] = static_cast<uint64_t>(rowFilterStrides[2]);
-    p.filterStrides[3] = static_cast<uint64_t>(rowFilterStrides[3]);
-    p.convDim          = 1;
+    setFilter(rowFilterDims, rowFilterStrides);
+    for (int i = 0; i < 4; ++i) {
+        p.outputDims[i]    = outputDims[i];
+        p.outputStrides[i] = outputStrides[i];
+        p.signalDims[i]    = tempDims[i];
+        p.signalStrides[i] = tempStrides[i];
+    }
+    p.convDim = 1;
     encoder->setComputePipelineState(pipeline);
     encoder->setBuffer(temp.buffer, temp.offset, 0);
     encoder->setBuffer(rowFilter.buffer, rowFilter.offset, 1);
