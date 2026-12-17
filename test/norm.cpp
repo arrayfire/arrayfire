@@ -70,6 +70,21 @@ double cpu_norm_pq_impl(af::dim4 &dims, std::vector<T> &value, double p,
     return norm;
 }
 
+// Widen on the host so the CPU reference does not require device FP64.
+template<typename Wide, typename Single>
+vector<Wide> normHostValues(const af::array &value) {
+    const auto wide = static_cast<af::dtype>(af::dtype_traits<Wide>::af_type);
+    const auto single = static_cast<af::dtype>(af::dtype_traits<Single>::af_type);
+    if (value.type() == wide) {
+        vector<Wide> result(value.elements());
+        value.host(result.data());
+        return result;
+    }
+    vector<Single> data(value.elements());
+    value.as(single).host(data.data());
+    return vector<Wide>(data.begin(), data.end());
+}
+
 double cpu_norm1(af::array &value) {
     double norm1;
     af::dim4 dims = value.dims();
@@ -78,12 +93,10 @@ double cpu_norm1(af::array &value) {
         value.host(values.data());
         norm1 = cpu_norm1_impl<half_float::half>(dims, values);
     } else if (value.type() == c32 || value.type() == c64) {
-        vector<complex<double>> values(value.elements());
-        value.as(c64).host(values.data());
+        auto values = normHostValues<complex<double>, complex<float>>(value);
         norm1 = cpu_norm1_impl<complex<double>>(dims, values);
     } else {
-        vector<double> values(value.elements());
-        value.as(f64).host(values.data());
+        auto values = normHostValues<double, float>(value);
         norm1 = cpu_norm1_impl<double>(dims, values);
     }
     return norm1;
@@ -97,12 +110,10 @@ double cpu_norm_pq(af::array &value, double p, double q) {
         value.host(values.data());
         norm2 = cpu_norm_pq_impl<half_float::half>(dims, values, p, q);
     } else if (value.type() == c32 || value.type() == c64) {
-        vector<complex<double>> values(value.elements());
-        value.as(c64).host(values.data());
+        auto values = normHostValues<complex<double>, complex<float>>(value);
         norm2 = cpu_norm_pq_impl<complex<double>>(dims, values, p, q);
     } else {
-        vector<double> values(value.elements());
-        value.as(f64).host(values.data());
+        auto values = normHostValues<double, float>(value);
         norm2 = cpu_norm_pq_impl<double>(dims, values, p, q);
     }
     return norm2;
@@ -127,12 +138,10 @@ double cpu_norm_inf(af::array &value) {
     double norm_inf;
     af::dim4 dims = value.dims();
     if (value.type() == c32 || value.type() == c64) {
-        vector<complex<double>> values(value.elements());
-        value.as(c64).host(values.data());
+        auto values = normHostValues<complex<double>, complex<float>>(value);
         norm_inf = cpu_norm_inf_impl<complex<double>>(dims, values);
     } else {
-        vector<double> values(value.elements());
-        value.as(f64).host(values.data());
+        auto values = normHostValues<double, float>(value);
         norm_inf = cpu_norm_inf_impl<double>(dims, values);
     }
     return norm_inf;
@@ -140,7 +149,14 @@ double cpu_norm_inf(af::array &value) {
 
 using norm_params = std::tuple<af::dim4, af::dtype>;
 class Norm
-    : public ::testing::TestWithParam<std::tuple<af::dim4, af::dtype>> {};
+    : public ::testing::TestWithParam<std::tuple<af::dim4, af::dtype>> {
+   protected:
+    void SetUp() override {
+        const auto type = std::get<1>(GetParam());
+        if (type == f16) { SUPPORTED_TYPE_CHECK(half_float::half); }
+        if (type == f64 || type == c64) { SUPPORTED_TYPE_CHECK(double); }
+    }
+};
 
 INSTANTIATE_TEST_CASE_P(
     Norm, Norm,
@@ -160,8 +176,6 @@ INSTANTIATE_TEST_CASE_P(
 TEST_P(Norm, Identity_AF_NORM_MATRIX_1) {
     using std::get;
     norm_params param = GetParam();
-    if (get<1>(param) == f16) SUPPORTED_TYPE_CHECK(half_float::half);
-    if (get<1>(param) == f64) SUPPORTED_TYPE_CHECK(double);
 
     array identity = af::identity(get<0>(param), get<1>(param));
     double result  = norm(identity, AF_NORM_MATRIX_1);
@@ -173,8 +187,6 @@ TEST_P(Norm, Identity_AF_NORM_MATRIX_1) {
 TEST_P(Norm, Random_AF_NORM_MATRIX_1) {
     using std::get;
     norm_params param = GetParam();
-    if (get<1>(param) == f16) SUPPORTED_TYPE_CHECK(half_float::half);
-    if (get<1>(param) == f64) SUPPORTED_TYPE_CHECK(double);
 
     array in      = af::randu(get<0>(param), get<1>(param)) - 0.5f;
     double result = norm(in, AF_NORM_MATRIX_1);
@@ -186,8 +198,6 @@ TEST_P(Norm, Random_AF_NORM_MATRIX_1) {
 TEST_P(Norm, Random_AF_NORM_VECTOR_1) {
     using std::get;
     norm_params param = GetParam();
-    if (get<1>(param) == f16) SUPPORTED_TYPE_CHECK(half_float::half);
-    if (get<1>(param) == f64) SUPPORTED_TYPE_CHECK(double);
 
     af::dim4 dims = get<0>(param);
     dims[1]       = 1;  // Test a vector
@@ -202,8 +212,6 @@ TEST_P(Norm, Random_AF_NORM_VECTOR_1) {
 TEST_P(Norm, Random_AF_NORM_VECTOR_INF) {
     using std::get;
     norm_params param = GetParam();
-    if (get<1>(param) == f16) SUPPORTED_TYPE_CHECK(half_float::half);
-    if (get<1>(param) == f64) SUPPORTED_TYPE_CHECK(double);
 
     af::dim4 dims = get<0>(param);
     dims[1]       = 1;  // Test a vector
@@ -218,8 +226,6 @@ TEST_P(Norm, Random_AF_NORM_VECTOR_INF) {
 TEST_P(Norm, Random_AF_NORM_VECTOR_2) {
     using std::get;
     norm_params param = GetParam();
-    if (get<1>(param) == f16) SUPPORTED_TYPE_CHECK(half_float::half);
-    if (get<1>(param) == f64) SUPPORTED_TYPE_CHECK(double);
 
     af::dim4 dims = get<0>(param);
     dims[1]       = 1;  // Test a vector
@@ -235,8 +241,6 @@ TEST_P(Norm, Random_AF_NORM_VECTOR_2) {
 TEST_P(Norm, Random_AF_NORM_VECTOR_P_P_EQUAL_3_POINT_5) {
     using std::get;
     norm_params param = GetParam();
-    if (get<1>(param) == f16) SUPPORTED_TYPE_CHECK(half_float::half);
-    if (get<1>(param) == f64) SUPPORTED_TYPE_CHECK(double);
 
     af::dim4 dims = get<0>(param);
     dims[1]       = 1;  // Test a vector
@@ -252,8 +256,6 @@ TEST_P(Norm, Random_AF_NORM_VECTOR_P_P_EQUAL_3_POINT_5) {
 TEST_P(Norm, Identity_AF_NORM_MATRIX_2_NOT_SUPPORTED) {
     using std::get;
     norm_params param = GetParam();
-    if (get<1>(param) == f16) SUPPORTED_TYPE_CHECK(half_float::half);
-    if (get<1>(param) == f64) SUPPORTED_TYPE_CHECK(double);
     try {
         double result =
             norm(af::identity(get<0>(param), get<1>(param)), AF_NORM_MATRIX_2);
@@ -268,8 +270,6 @@ TEST_P(Norm, Identity_AF_NORM_MATRIX_2_NOT_SUPPORTED) {
 TEST_P(Norm, Identity_AF_NORM_MATRIX_INF) {
     using std::get;
     norm_params param = GetParam();
-    if (get<1>(param) == f16) SUPPORTED_TYPE_CHECK(half_float::half);
-    if (get<1>(param) == f64) SUPPORTED_TYPE_CHECK(double);
     array in        = af::identity(get<0>(param), get<1>(param));
     double result   = norm(in, AF_NORM_MATRIX_INF);
     double norm_inf = cpu_norm_inf(in);
@@ -280,8 +280,6 @@ TEST_P(Norm, Identity_AF_NORM_MATRIX_INF) {
 TEST_P(Norm, Random_AF_NORM_MATRIX_INF) {
     using std::get;
     norm_params param = GetParam();
-    if (get<1>(param) == f16) SUPPORTED_TYPE_CHECK(half_float::half);
-    if (get<1>(param) == f64) SUPPORTED_TYPE_CHECK(double);
     array in        = af::randu(get<0>(param), get<1>(param));
     double result   = norm(in, AF_NORM_MATRIX_INF);
     double norm_inf = cpu_norm_inf(in);

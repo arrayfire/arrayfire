@@ -288,6 +288,11 @@ make_test(SRC approx1.cpp)
 make_test(SRC approx2.cpp)
 make_test(SRC array.cpp CXX11)
 make_test(SRC array_death_tests.cpp CXX11 SERIAL)
+if(TEST test_array_death_tests_metal)
+  # Re-exec the child so it can connect to the Metal compiler service.
+  set_property(TEST test_array_death_tests_metal APPEND PROPERTY
+    ENVIRONMENT GTEST_DEATH_TEST_STYLE=threadsafe)
+endif()
 make_test(SRC arrayio.cpp)
 make_test(SRC assign.cpp CXX11)
 make_test(SRC backend.cpp CXX11)

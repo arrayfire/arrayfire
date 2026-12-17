@@ -408,7 +408,8 @@ TYPED_TEST_SUITE(TransformV2, TestTypes);
 template<typename T>
 class TransformV2TuxNearest : public TransformV2<T> {
    protected:
-    void SetUp() {
+    void SetUp() override {
+        SUPPORTED_TYPE_CHECK(T);
         this->setTestData(string(TEST_DIR "/transform/tux_nearest.test"),
                           string(TEST_DIR "/transform/tux_tmat.test"));
         this->setInterpType(AF_INTERP_NEAREST);
