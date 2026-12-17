@@ -48,9 +48,14 @@ Array<T> fftconvolve(Array<T> const& signal, Array<T> const& filter,
         dim4 packedDims(1, 1, 1, 1);
         array<int, AF_MAX_DIMS> fftDims{};
 
-        fftDims[rank - 1] = nextpow2(
-            static_cast<unsigned>(static_cast<int>(ceil(sd[0] / 2.f)) +
-                                  fd[0] - 1));
+        // A split signal adds two independently rounded partial convolutions
+        // in the overlap region. For large 2D float filters use a single real
+        // signal per complex transform to avoid that extra rounding.
+        const bool split = !(std::is_same_v<T, float> && rank == 2 &&
+                             fd[0] * fd[1] >= 65536 && kind == AF_BATCH_NONE);
+        const dim_t signalLength = split ? divup(sd[0], 2) : sd[0];
+        fftDims[rank - 1] =
+            nextpow2(static_cast<unsigned>(signalLength + fd[0] - 1));
         packedDims[0] = 2 * fftDims[rank - 1];
         fftScale *= fftDims[rank - 1];
 
@@ -79,11 +84,15 @@ Array<T> fftconvolve(Array<T> const& signal, Array<T> const& filter,
         dim4 paddedSigStrides = calcStrides(paddedSigDims);
         dim4 paddedFilStrides = calcStrides(paddedFilDims);
 
-        // Number of packed complex elements in dimension 0.
-        dim_t sig_half_d0 = divup(sd[0], 2);
-
-        getQueue().enqueueNative(kernel::packData<T>, packed, paddedSigDims,
-                                 paddedSigStrides, signal);
+        // Without packing, every output sample is in the real channel.
+        const dim_t splitAt = split ? signalLength : packedDims[0] / 2;
+        if (split) {
+            getQueue().enqueueNative(kernel::packData<T>, packed, paddedSigDims,
+                                     paddedSigStrides, signal);
+        } else {
+            getQueue().enqueueNative(kernel::padArray<T>, packed, paddedSigDims,
+                                     paddedSigStrides, signal, 0);
+        }
         const dim_t offset = paddedSigStrides[3] * paddedSigDims[3];
         getQueue().enqueueNative(kernel::padArray<T>, packed, paddedFilDims,
                                  paddedFilStrides, filter, offset);
@@ -97,17 +106,16 @@ Array<T> fftconvolve(Array<T> const& signal, Array<T> const& filter,
         transformed.device();
         fftComplexFloat(transformed.getBuffer(), packed.getBuffer(),
                         logicalFftDims, rank, false);
-        copyArray(packed, transformed);
 
-        getQueue().enqueueNative(kernel::fftConvolveMultiplyMetal, packed,
+        getQueue().enqueueNative(kernel::fftConvolveMultiplyMetal, transformed,
                                  paddedSigDims, paddedSigStrides, paddedFilDims,
                                  paddedFilStrides, kind, offset);
 
-        transformed = createEmptyArray<float>(packedDims);
-        transformed.device();
-        fftComplexFloat(transformed.getBuffer(), packed.getBuffer(),
+        // Reuse the original allocation as the inverse destination. Products
+        // occupy the leading signal batches except when broadcasting the LHS.
+        if (kind != AF_BATCH_RHS) logicalFftDims[rank] = sbatch;
+        fftComplexFloat(packed.getBuffer(), transformed.getBuffer(),
                         logicalFftDims, rank, true);
-        copyArray(packed, transformed);
 
         dim4 oDims(1);
         if (expand) {
@@ -127,7 +135,7 @@ Array<T> fftconvolve(Array<T> const& signal, Array<T> const& filter,
 
         Array<T> out = createEmptyArray<T>(oDims);
         getQueue().enqueueNative(kernel::reorder<T>, out, packed, filter,
-                                 sig_half_d0, fftScale, paddedSigDims,
+                                 splitAt, fftScale, paddedSigDims,
                                  paddedSigStrides, paddedFilDims,
                                  paddedFilStrides, kind, rank, expand);
         return out;
