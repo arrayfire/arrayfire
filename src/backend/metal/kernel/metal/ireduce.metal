@@ -92,6 +92,78 @@ DEFINE_IREDUCE(ireduce_short, short, short, 32767, -32768)
 DEFINE_IREDUCE(ireduce_ushort, ushort, ushort, 65535, 0)
 DEFINE_IREDUCE(ireduce_half, half, float, INFINITY, -INFINITY)
 
+#define DEFINE_IREDUCE_PARALLEL(NAME, INPUT_TYPE, COMPUTE_TYPE, MINIMUM, MAXIMUM) \
+kernel void NAME( \
+    const device INPUT_TYPE* input [[buffer(0)]], \
+    device INPUT_TYPE* output [[buffer(1)]], \
+    device uint* locations [[buffer(2)]], \
+    constant IReduceParams& p [[buffer(3)]], \
+    uint group [[threadgroup_position_in_grid]], \
+    uint lane [[thread_index_in_threadgroup]]) { \
+    threadgroup COMPUTE_TYPE values[256]; \
+    threadgroup uint indices[256]; \
+    threadgroup uchar valid[256]; \
+    ulong q = group, c[4]; \
+    c[0] = q % p.outputDims[0]; q /= p.outputDims[0]; \
+    c[1] = q % p.outputDims[1]; q /= p.outputDims[1]; \
+    c[2] = q % p.outputDims[2]; q /= p.outputDims[2]; \
+    c[3] = q; \
+    ulong oi = 0, ii = 0; \
+    for (uint d = 0; d < 4; ++d) { \
+        oi += c[d] * p.outputStrides[d]; \
+        ii += c[d] * p.inputStrides[d]; \
+    } \
+    bool found = false; \
+    COMPUTE_TYPE best = p.isMax ? COMPUTE_TYPE(MAXIMUM) : COMPUTE_TYPE(MINIMUM); \
+    uint bestIndex = 0; \
+    for (ulong i = lane; i < p.inputDims[p.dimension]; i += 256) { \
+        const INPUT_TYPE raw = input[ii + i * p.inputStrides[p.dimension]]; \
+        if (ireduceIsNan(raw)) continue; \
+        const COMPUTE_TYPE value = COMPUTE_TYPE(ireduceConvert(raw)); \
+        const uint index = uint(i); \
+        const bool better = !found || \
+            (p.isMax ? (ireduceScore(value) > ireduceScore(best) || \
+                        (ireduceScore(value) == ireduceScore(best) && index < bestIndex)) \
+                     : (ireduceScore(value) < ireduceScore(best) || \
+                        (ireduceScore(value) == ireduceScore(best) && index > bestIndex))); \
+        if (better) { best = value; bestIndex = index; found = true; } \
+    } \
+    values[lane] = best; \
+    indices[lane] = bestIndex; \
+    valid[lane] = found; \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    for (uint stride = 128; stride > 0; stride >>= 1) { \
+        if (lane < stride && valid[lane + stride]) { \
+            const COMPUTE_TYPE rhs = values[lane + stride]; \
+            const uint rhsIndex = indices[lane + stride]; \
+            const bool better = !valid[lane] || \
+                (p.isMax ? (ireduceScore(rhs) > ireduceScore(values[lane]) || \
+                            (ireduceScore(rhs) == ireduceScore(values[lane]) && rhsIndex < indices[lane])) \
+                         : (ireduceScore(rhs) < ireduceScore(values[lane]) || \
+                            (ireduceScore(rhs) == ireduceScore(values[lane]) && rhsIndex > indices[lane]))); \
+            if (better) { values[lane] = rhs; indices[lane] = rhsIndex; } \
+            valid[lane] = 1; \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+    } \
+    if (lane == 0) { \
+        output[oi] = INPUT_TYPE(values[0]); \
+        locations[oi] = valid[0] ? indices[0] : 0; \
+    } \
+}
+
+DEFINE_IREDUCE_PARALLEL(ireduce_float_parallel, float, float, INFINITY, -INFINITY)
+DEFINE_IREDUCE_PARALLEL(ireduce_cfloat_parallel, float2, float2, float2(INFINITY), float2(-INFINITY))
+DEFINE_IREDUCE_PARALLEL(ireduce_int_parallel, int, int, 0x7fffffff, (-0x7fffffff - 1))
+DEFINE_IREDUCE_PARALLEL(ireduce_uint_parallel, uint, uint, 0xffffffffu, 0u)
+DEFINE_IREDUCE_PARALLEL(ireduce_long_parallel, long, long, 0x7fffffffffffffffL, (-0x7fffffffffffffffL - 1L))
+DEFINE_IREDUCE_PARALLEL(ireduce_ulong_parallel, ulong, ulong, 0xffffffffffffffffUL, 0UL)
+DEFINE_IREDUCE_PARALLEL(ireduce_char_parallel, char, char, 127, -128)
+DEFINE_IREDUCE_PARALLEL(ireduce_uchar_parallel, uchar, uchar, 255, 0)
+DEFINE_IREDUCE_PARALLEL(ireduce_short_parallel, short, short, 32767, -32768)
+DEFINE_IREDUCE_PARALLEL(ireduce_ushort_parallel, ushort, ushort, 65535, 0)
+DEFINE_IREDUCE_PARALLEL(ireduce_half_parallel, half, float, INFINITY, -INFINITY)
+
 #define DEFINE_IREDUCE_ALL_PARALLEL(NAME, INPUT_TYPE, COMPUTE_TYPE, MINIMUM, \
                                     MAXIMUM)                                  \
 kernel void NAME##_partial(                                                  \

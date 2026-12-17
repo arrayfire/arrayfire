@@ -1531,10 +1531,47 @@ void launchMetalIReduce(BufferParam output, size_t outputBytes,
     }
     p.dimension = static_cast<uint32_t>(dimension);
     p.isMax     = isMax;
-    launchInputTwoOutputKernel(
-        output, locations, outputBytes, input, inputBytes,
-        static_cast<size_t>(outputDims.elements()), &p, sizeof(p),
-        ireduceFunctionName(type), "indexed reduction");
+    // A threadgroup cooperates on long reduction axes. Keep the scalar
+    // kernel for short axes to avoid threadgroup overhead.
+    const size_t outputCount = static_cast<size_t>(outputDims.elements());
+    if (inputDims[dimension] >= 1024 && outputCount && outputBytes) {
+        if (!input.buffer || !output.buffer || !locations.buffer)
+            AF_ERROR("Could not allocate Metal buffers", AF_ERR_NO_MEM);
+        if (outputCount > std::numeric_limits<uint32_t>::max())
+            AF_ERROR("Metal indexed-reduction dispatch exceeds the supported grid size",
+                     AF_ERR_SIZE);
+        const char* baseName = ireduceFunctionName(type);
+        if (!baseName)
+            AF_ERROR("Indexed reduction type is not supported by Metal",
+                     AF_ERR_NOT_SUPPORTED);
+        const std::string name = std::string(baseName) + "_parallel";
+        auto* pipeline = metalPipeline(name.c_str());
+        auto commandBuffer = NS::RetainPtr(metalCommandQueue()->commandBuffer());
+        auto encoder = commandBuffer
+                           ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
+                           : nullptr;
+        if (!commandBuffer || !encoder)
+            AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
+        encoder->setComputePipelineState(pipeline);
+        encoder->setBuffer(input.buffer, input.offset, 0);
+        encoder->setBuffer(output.buffer, output.offset, 1);
+        encoder->setBuffer(locations.buffer, locations.offset, 2);
+        encoder->setBytes(&p, sizeof(p), 3);
+        encoder->dispatchThreadgroups(MTL::Size(outputCount, 1, 1),
+                                      MTL::Size(256, 1, 1));
+        encoder->endEncoding();
+        submitCommandBuffer(commandBuffer.get());
+        if (commandBuffer->status() == MTL::CommandBufferStatusError) {
+            const std::string message = metalErrorDescription(
+                commandBuffer->error(), "Metal indexed reduction dispatch failed");
+            AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
+        }
+    } else {
+        launchInputTwoOutputKernel(
+            output, locations, outputBytes, input, inputBytes,
+            outputCount, &p, sizeof(p), ireduceFunctionName(type),
+            "indexed reduction");
+    }
     UNUSED(locationsBytes);
 }
 
