@@ -552,7 +552,10 @@ struct SparseArithParams {
     uint32_t nonzeros;
     uint32_t rows;
     uint32_t columns;
-    uint32_t rhsStride;
+    int64_t rhsStride0;
+    int64_t rhsStride1;
+    int64_t outputStride0;
+    int64_t outputStride1;
     uint32_t csr;
     uint32_t reverse;
     uint32_t operation;

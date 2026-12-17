@@ -2580,7 +2580,9 @@ void launchMetalSparseArithDense(
     if (!suffix) AF_ERROR("Metal sparse arithmetic type is not supported", AF_ERR_NOT_SUPPORTED);
     const size_t nonzeros = valuesBytes / (type == c32 ? sizeof(float) * 2 : sizeof(float));
     SparseArithParams p{uint32_t(nonzeros), uint32_t(outputDims[0]),
-                        uint32_t(outputDims[1]), uint32_t(rhsStrides[1]),
+                        uint32_t(outputDims[1]), rhsStrides[0],
+                        rhsStrides[1], outputStrides[0],
+                        outputStrides[1],
                         uint32_t(csr), uint32_t(reverse), operation};
     if (!output.buffer || !values.buffer || !rows.buffer || !columns.buffer ||
         !rhs.buffer)
@@ -2623,7 +2625,8 @@ void launchMetalSparseArithValues(
     if (!suffix) AF_ERROR("Metal sparse arithmetic type is not supported", AF_ERR_NOT_SUPPORTED);
     const size_t nonzeros = valuesBytes / (type == c32 ? sizeof(float) * 2 : sizeof(float));
     SparseArithParams p{uint32_t(nonzeros), uint32_t(rhsDims[0]),
-                        uint32_t(rhsDims[1]), uint32_t(rhsStrides[1]),
+                        uint32_t(rhsDims[1]), rhsStrides[0],
+                        rhsStrides[1], 0, 0,
                         uint32_t(csr), uint32_t(reverse), operation};
     if (!values.buffer || !rows.buffer || !columns.buffer || !rhs.buffer)
         AF_ERROR("Could not allocate Metal sparse arithmetic buffers", AF_ERR_NO_MEM);
