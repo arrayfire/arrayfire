@@ -1384,7 +1384,7 @@ void launchMetalReduce(
     encoder->setBuffer(input.buffer, input.offset, 0);
     encoder->setBuffer(partials.get(), 0, 1);
     encoder->setBytes(&p, sizeof(p), 2);
-    encoder->dispatchThreadgroups(MTL::Size(groupCount, 1, 1),
+    encoder->dispatchThreadgroups(MTL::Size(chunkCount, outputCount, 1),
                                   MTL::Size(chunkSize, 1, 1));
     encoder->memoryBarrier(MTL::BarrierScopeBuffers);
 

@@ -113,6 +113,48 @@ float2 reduceCombine(const float2 lhs, const float2 rhs,
     return lhs + rhs;
 }
 
+// Retain the tree for types and operations without a SIMD reduction.
+template<typename T>
+void reduceGroup(threadgroup T* values, const T result, const uint lane,
+                 const uint simdLane, const uint simdGroup,
+                 const uint simdWidth, const uint operation, const T identity) {
+    values[lane] = result;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128; stride > 0; stride >>= 1) {
+        if (lane < stride)
+            values[lane] = reduceCombine(values[lane], values[lane + stride],
+                                         operation);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+float reduceFloatSIMD(const float value, const uint operation) {
+    if (operation == REDUCE_MIN) return simd_min(value);
+    if (operation == REDUCE_MAX) return simd_max(value);
+    return simd_sum(value);
+}
+
+// Reduce each SIMD group, then combine the subtotals in the first group.
+void reduceGroup(threadgroup float* values, const float result, const uint lane,
+                 const uint simdLane, const uint simdGroup,
+                 const uint simdWidth, const uint operation, const float identity) {
+    if (simdWidth < 16 || (operation != REDUCE_ADD &&
+                           operation != REDUCE_MIN && operation != REDUCE_MAX)) {
+        reduceGroup<float>(values, result, lane, simdLane, simdGroup,
+                           simdWidth, operation, identity);
+        return;
+    }
+    const float subtotal = reduceFloatSIMD(result, operation);
+    if (simdLane == 0) values[simdGroup] = subtotal;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simdGroup == 0) {
+        float value = simdLane < 256 / simdWidth ? values[simdLane] : identity;
+        value = reduceFloatSIMD(value, operation);
+        if (simdLane == 0) values[0] = value;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
 #define REDUCE_VALUE(INPUT_TYPE, COMPUTE_TYPE, INPUT_INDEX, MINIMUM, MAXIMUM) \
     const INPUT_TYPE inputValue = input[INPUT_INDEX];                        \
     COMPUTE_TYPE value = COMPUTE_TYPE(0);                                    \
@@ -135,7 +177,10 @@ kernel void NAME##_partial(                                                  \
     device COMPUTE_TYPE* partials [[buffer(1)]],                             \
     constant ReduceParams& p [[buffer(2)]],                                  \
     uint3 group [[threadgroup_position_in_grid]],                            \
-    uint lane [[thread_index_in_threadgroup]]) {                             \
+    uint lane [[thread_index_in_threadgroup]],                               \
+    uint simdLane [[thread_index_in_simdgroup]],                             \
+    uint simdGroup [[simdgroup_index_in_threadgroup]],                       \
+    uint simdWidth [[threads_per_simdgroup]]) {                              \
     threadgroup COMPUTE_TYPE values[256];                                    \
     const ulong outputTotal = p.outputDims[0] * p.outputDims[1] *            \
                               p.outputDims[2] * p.outputDims[3];              \
@@ -143,18 +188,28 @@ kernel void NAME##_partial(                                                  \
                              p.inputDims[2] * p.inputDims[3];                 \
     const ulong length = p.reduceAll ? inputTotal : p.inputDims[p.dimension];\
     const ulong chunks = max((length + 255) / 256, 1UL);                     \
-    const ulong outputIndex = ulong(group.x) / chunks;                       \
-    const ulong chunk = ulong(group.x) % chunks;                             \
+    const ulong outputIndex = group.y;                                       \
+    const ulong chunk = group.x;                                             \
     if (outputIndex >= outputTotal) return;                                  \
     COMPUTE_TYPE result = COMPUTE_TYPE(0);                                   \
     if (p.operation == REDUCE_MUL || p.operation == REDUCE_AND)              \
         result = (ONE);                                                       \
     if (p.operation == REDUCE_MIN) result = (MINIMUM);                       \
     if (p.operation == REDUCE_MAX) result = (MAXIMUM);                       \
+    const COMPUTE_TYPE identity = result;                                    \
     const ulong i = chunk * 256 + lane;                                      \
     if (i < length) {                                                        \
         long inputIndex = 0;                                                 \
-        if (p.reduceAll) {                                                   \
+        if (!p.reduceAll && p.dimension < 2 &&                               \
+            p.inputDims[2] == 1 && p.inputDims[3] == 1) {                    \
+            inputIndex = long(outputIndex) * p.inputStrides[1 - p.dimension] +\
+                         long(i) * p.inputStrides[p.dimension];              \
+        } else if (p.reduceAll && p.inputStrides[0] == 1 &&                  \
+                   p.inputStrides[1] == long(p.inputDims[0]) &&              \
+                   p.inputStrides[2] == long(p.inputDims[0] * p.inputDims[1]) &&\
+                   p.inputStrides[3] == p.inputStrides[2] * long(p.inputDims[2])) {\
+            inputIndex = long(i);                                            \
+        } else if (p.reduceAll) {                                            \
             ulong q = i;                                                     \
             for (uint d = 0; d < 4; ++d) {                                  \
                 const ulong coordinate = q % p.inputDims[d];                 \
@@ -173,22 +228,19 @@ kernel void NAME##_partial(                                                  \
         REDUCE_VALUE(INPUT_TYPE, COMPUTE_TYPE, inputIndex, MINIMUM, MAXIMUM) \
         result = value;                                                      \
     }                                                                        \
-    values[lane] = result;                                                   \
-    threadgroup_barrier(mem_flags::mem_threadgroup);                         \
-    for (uint stride = 128; stride > 0; stride >>= 1) {                     \
-        if (lane < stride)                                                   \
-            values[lane] = reduceCombine(values[lane], values[lane + stride],\
-                                         p.operation);                       \
-        threadgroup_barrier(mem_flags::mem_threadgroup);                     \
-    }                                                                        \
-    if (lane == 0) partials[group.x] = values[0];                            \
+    reduceGroup(values, result, lane, simdLane, simdGroup, simdWidth,        \
+                p.operation, identity);                                      \
+    if (lane == 0) partials[outputIndex * chunks + chunk] = values[0];       \
 }                                                                            \
 kernel void NAME##_final(                                                   \
     const device COMPUTE_TYPE* partials [[buffer(0)]],                      \
     device OUTPUT_TYPE* output [[buffer(1)]],                                \
     constant ReduceParams& p [[buffer(2)]],                                  \
     uint outputLinear [[threadgroup_position_in_grid]],                      \
-    uint lane [[thread_index_in_threadgroup]]) {                             \
+    uint lane [[thread_index_in_threadgroup]],                               \
+    uint simdLane [[thread_index_in_simdgroup]],                             \
+    uint simdGroup [[simdgroup_index_in_threadgroup]],                       \
+    uint simdWidth [[threads_per_simdgroup]]) {                              \
     threadgroup COMPUTE_TYPE values[256];                                    \
     const ulong outputTotal = p.outputDims[0] * p.outputDims[1] *            \
                               p.outputDims[2] * p.outputDims[3];              \
@@ -202,18 +254,13 @@ kernel void NAME##_final(                                                   \
         result = (ONE);                                                       \
     if (p.operation == REDUCE_MIN) result = (MINIMUM);                       \
     if (p.operation == REDUCE_MAX) result = (MAXIMUM);                       \
+    const COMPUTE_TYPE identity = result;                                    \
     for (ulong i = lane; i < chunks; i += 256)                               \
         result = reduceCombine(result,                                       \
                                partials[ulong(outputLinear) * chunks + i],   \
                                p.operation);                                 \
-    values[lane] = result;                                                   \
-    threadgroup_barrier(mem_flags::mem_threadgroup);                         \
-    for (uint stride = 128; stride > 0; stride >>= 1) {                     \
-        if (lane < stride)                                                   \
-            values[lane] = reduceCombine(values[lane], values[lane + stride],\
-                                         p.operation);                       \
-        threadgroup_barrier(mem_flags::mem_threadgroup);                     \
-    }                                                                        \
+    reduceGroup(values, result, lane, simdLane, simdGroup, simdWidth,        \
+                p.operation, identity);                                      \
     if (lane == 0) {                                                         \
         ulong q = outputLinear;                                              \
         long outputOffset = 0;                                               \
@@ -361,7 +408,10 @@ kernel void NAME(const device uint* offsets [[buffer(0)]],                    \
                  constant ReduceByKeyParams& p [[buffer(3)]],                 \
                  uint group [[threadgroup_position_in_grid]],                \
                  uint gid [[thread_position_in_grid]],                        \
-                 uint tid [[thread_index_in_threadgroup]]) {                  \
+                 uint tid [[thread_index_in_threadgroup]],                   \
+                 uint simdLane [[thread_index_in_simdgroup]],                \
+                 uint simdGroup [[simdgroup_index_in_threadgroup]],          \
+                 uint simdWidth [[threads_per_simdgroup]]) {                 \
     threadgroup COMPUTE_TYPE values[256];                                     \
     const uint run = p.parallel ? group : gid;                              \
     const uint segment = run % p.nReduced;                                    \
@@ -380,6 +430,7 @@ kernel void NAME(const device uint* offsets [[buffer(0)]],                    \
         result = (ONE);                                                       \
     if (p.operation == REDUCE_MIN) result = (MINIMUM);                        \
     if (p.operation == REDUCE_MAX) result = (MAXIMUM);                        \
+    const COMPUTE_TYPE identity = result;                                    \
     const ulong start = offsets[segment];                                     \
     const ulong end = segment + 1 < p.nReduced ? offsets[segment + 1] :       \
                       p.inputDims[p.dimension];                               \
@@ -394,13 +445,8 @@ kernel void NAME(const device uint* offsets [[buffer(0)]],                    \
             OUTPUT_TYPE(result);                                              \
         return;                                                               \
     }                                                                         \
-    values[lane] = result;                                                    \
-    threadgroup_barrier(mem_flags::mem_threadgroup);                          \
-    for (uint stride = 128; stride > 0; stride >>= 1) {                       \
-        if (lane < stride)                                                    \
-            values[lane] = reduceCombine(values[lane], values[lane + stride], p.operation);\
-        threadgroup_barrier(mem_flags::mem_threadgroup);                      \
-    }                                                                         \
+    reduceGroup(values, result, lane, simdLane, simdGroup, simdWidth,        \
+                p.operation, identity);                                      \
     if (lane == 0)                                                            \
         output[outputBase + long(segment) * p.outputStrides[p.dimension]] =   \
             OUTPUT_TYPE(values[0]);                                           \
