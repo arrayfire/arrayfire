@@ -62,6 +62,18 @@ namespace metal {
 
 namespace {
 
+// Zero-copy imports may be accessed by host-side operations as well as
+// GPU kernels. Private buffers cannot supply a host pointer.
+void checkImportedBuffer(MTL::Buffer *buffer) {
+    if (!buffer || buffer->device() != &getDevice()) {
+        AF_ERROR("Expected a Metal buffer on the active device", AF_ERR_ARG);
+    }
+    if (buffer->storageMode() != MTL::StorageModeShared) {
+        AF_ERROR("Metal array imports require shared storage",
+                 AF_ERR_NOT_SUPPORTED);
+    }
+}
+
 template<typename T>
 void verifyTypeSupport() {}
 
@@ -134,6 +146,7 @@ Array<T>::Array(const dim4 &dims, T *const in_data, bool is_device,
         "Array<T>::info must be the first member variable of Array<T>");
     if (is_device && !copy_device) {
         auto *buffer = reinterpret_cast<MTL::Buffer *>(in_data);
+        checkImportedBuffer(buffer);
         retainBuffer(buffer);
         data = shared_ptr<MTL::Buffer>(
             buffer, [](MTL::Buffer *value) {
@@ -187,6 +200,7 @@ Array<T>::Array(const dim4 &dims, const dim4 &strides, dim_t offset_,
     , owner(true) {
     if (is_device) {
         auto *buffer = reinterpret_cast<MTL::Buffer *>(in_data);
+        checkImportedBuffer(buffer);
         retainBuffer(buffer);
         data = shared_ptr<MTL::Buffer>(
             buffer, [](MTL::Buffer *value) {

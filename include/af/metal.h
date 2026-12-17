@@ -244,7 +244,7 @@ static inline BufferView getBuffer(const af::array &arr) {
    Create an ArrayFire array backed by a native Metal buffer.
 
    ArrayFire retains \p buffer. The input must be a contiguous allocation on
-   the active ArrayFire Metal device.
+   the active ArrayFire Metal device with MTL::StorageModeShared.
 
    \ingroup metal_mat
  */
