@@ -127,6 +127,7 @@ const char* dotFunctionName(const af_dtype type) {
 
 const char* gemmFunctionName(const af_dtype type) {
     switch (type) {
+        case f16: return "gemm_half";
         case f32: return "gemm_float";
         case c32: return "gemm_cfloat";
         default: return nullptr;

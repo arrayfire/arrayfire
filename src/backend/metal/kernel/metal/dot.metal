@@ -143,16 +143,30 @@ inline float2 gemmScale(const float2 accum, const float2 oldValue,
            dotMultiply(float2(betaReal, betaImag), oldValue);
 }
 
+inline long gemmBatchOffset(constant ulong* dims, constant long* strides,
+                            ulong b2, ulong b3) {
+    return (dims[2] == 1 ? 0 : long(b2) * strides[2]) +
+           (dims[3] == 1 ? 0 : long(b3) * strides[3]);
+}
+
+template<typename T>
+inline void gemmWrite(device T* out, float value, constant GemmParams& p) {
+    float result = p.alphaReal * value;
+    if (p.betaReal != 0) result += p.betaReal * float(*out);
+    *out = T(result);
+}
+
 #if __METAL_VERSION__ >= 230
 #include <metal_simdgroup_matrix>
 
 // ArrayFire stores matrices in column-major order. Compute C^T = B^T A^T
 // using row-major SIMD-group loads and stores, with one group per output tile.
-template<uint Blocks>
-inline void gemmSimd(const device float* lhs, const device float* rhs,
-                     device float* output, constant GemmParams& p, uint2 group) {
-    const ulong row = ulong(group.x) * Blocks * 8;
-    const ulong col = ulong(group.y) * Blocks * 8;
+template<uint Blocks, bool Direct, typename T, typename Fragment, typename Destination>
+inline void gemmSimd(const device T* lhs, const device T* rhs, Destination c,
+                     ulong ldc, constant GemmParams& p, ulong row, ulong col) {
+    const ulong lda = Direct ? p.m : p.lhsStrides[1];
+    const ulong ldb = Direct ? p.k : p.rhsStrides[1];
+    const bool ta = !Direct && p.transposeLhs, tb = !Direct && p.transposeRhs;
     // Named fragments keep the accumulators in registers on Apple GPUs.
     // Indexing an array of fragments was slower even with unrolled loops.
     const auto zero = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -161,21 +175,23 @@ inline void gemmSimd(const device float* lhs, const device float* rhs,
     simdgroup_float8x8 c20 = zero, c21 = zero, c22 = zero, c23 = zero;
     simdgroup_float8x8 c30 = zero, c31 = zero, c32 = zero, c33 = zero;
 
-    for (ulong k = 0; k < p.k; k += 8) {
-        simdgroup_float8x8 a0, a1, a2, a3, b0, b1, b2, b3;
-        const device float* a = lhs + k * p.m + row;
-        const device float* b = rhs + col * p.k + k;
-        simdgroup_load(a0, a, p.m);
-        simdgroup_load(b0, b, p.k);
+    for (ulong k = 0; k + 8 <= p.k; k += 8) {
+        Fragment a0, a1, a2, a3, b0, b1, b2, b3;
+        const device T* a = lhs + (ta ? row * lda + k : k * lda + row);
+        const device T* b = rhs + (tb ? k * ldb + col : col * ldb + k);
+        const ulong da = ta ? 8 * lda : 8;
+        const ulong db = tb ? 8 : 8 * ldb;
+        simdgroup_load(a0, a, lda, ulong2(0), ta);
+        simdgroup_load(b0, b, ldb, ulong2(0), tb);
         if (Blocks >= 2) {
-            simdgroup_load(a1, a + 8, p.m);
-            simdgroup_load(b1, b + 8ul * p.k, p.k);
+            simdgroup_load(a1, a + da, lda, ulong2(0), ta);
+            simdgroup_load(b1, b + db, ldb, ulong2(0), tb);
         }
         if (Blocks == 4) {
-            simdgroup_load(a2, a + 16, p.m);
-            simdgroup_load(a3, a + 24, p.m);
-            simdgroup_load(b2, b + 16ul * p.k, p.k);
-            simdgroup_load(b3, b + 24ul * p.k, p.k);
+            simdgroup_load(a2, a + 2 * da, lda, ulong2(0), ta);
+            simdgroup_load(a3, a + 3 * da, lda, ulong2(0), ta);
+            simdgroup_load(b2, b + 2 * db, ldb, ulong2(0), tb);
+            simdgroup_load(b3, b + 3 * db, ldb, ulong2(0), tb);
         }
 
         simdgroup_multiply_accumulate(c00, b0, a0, c00);
@@ -200,52 +216,151 @@ inline void gemmSimd(const device float* lhs, const device float* rhs,
         }
     }
 
-    device float* c = output + col * p.m + row;
-    simdgroup_store(c00, c, p.m);
+    simdgroup_store(c00, c, ldc);
     if (Blocks >= 2) {
-        simdgroup_store(c01, c + 8, p.m);
-        simdgroup_store(c10, c + 8ul * p.m, p.m);
-        simdgroup_store(c11, c + 8ul * p.m + 8, p.m);
+        simdgroup_store(c01, c + 8, ldc);
+        simdgroup_store(c10, c + 8ul * ldc, ldc);
+        simdgroup_store(c11, c + 8ul * ldc + 8, ldc);
     }
     if (Blocks >= 4) {
-        simdgroup_store(c02, c + 16, p.m);
-        simdgroup_store(c03, c + 24, p.m);
-        simdgroup_store(c12, c + 8ul * p.m + 16, p.m);
-        simdgroup_store(c13, c + 8ul * p.m + 24, p.m);
-        simdgroup_store(c20, c + 16ul * p.m, p.m);
-        simdgroup_store(c21, c + 16ul * p.m + 8, p.m);
-        simdgroup_store(c22, c + 16ul * p.m + 16, p.m);
-        simdgroup_store(c23, c + 16ul * p.m + 24, p.m);
-        simdgroup_store(c30, c + 24ul * p.m, p.m);
-        simdgroup_store(c31, c + 24ul * p.m + 8, p.m);
-        simdgroup_store(c32, c + 24ul * p.m + 16, p.m);
-        simdgroup_store(c33, c + 24ul * p.m + 24, p.m);
+        simdgroup_store(c02, c + 16, ldc);
+        simdgroup_store(c03, c + 24, ldc);
+        simdgroup_store(c12, c + 8ul * ldc + 16, ldc);
+        simdgroup_store(c13, c + 8ul * ldc + 24, ldc);
+        simdgroup_store(c20, c + 16ul * ldc, ldc);
+        simdgroup_store(c21, c + 16ul * ldc + 8, ldc);
+        simdgroup_store(c22, c + 16ul * ldc + 16, ldc);
+        simdgroup_store(c23, c + 16ul * ldc + 24, ldc);
+        simdgroup_store(c30, c + 24ul * ldc, ldc);
+        simdgroup_store(c31, c + 24ul * ldc + 8, ldc);
+        simdgroup_store(c32, c + 24ul * ldc + 16, ldc);
+        simdgroup_store(c33, c + 24ul * ldc + 24, ldc);
     }
 }
 
-#define DEFINE_SIMD_GEMM(TILE)                                              \
-kernel void gemm_float_simd_##TILE(const device float* lhs [[buffer(0)]],    \
-                                   const device float* rhs [[buffer(1)]],    \
-                                   device float* output [[buffer(2)]],       \
-                                   constant GemmParams& p [[buffer(3)]],     \
-                                   uint2 group [[threadgroup_position_in_grid]]) { \
-    gemmSimd<TILE / 8>(lhs, rhs, output, p, group);                         \
+template<uint Tile, typename T, typename Fragment>
+inline void gemmBlock(const device T* lhs, const device T* rhs, device T* out,
+                      constant GemmParams& p, uint3 group, uint lane,
+                      threadgroup float* scratch) {
+    const ulong b2 = group.z % p.outputDims[2], b3 = group.z / p.outputDims[2];
+    lhs += gemmBatchOffset(p.lhsDims, p.lhsStrides, b2, b3);
+    rhs += gemmBatchOffset(p.rhsDims, p.rhsStrides, b2, b3);
+    out += gemmBatchOffset(p.outputDims, p.outputStrides, b2, b3);
+    const ulong firstRow = ulong(group.x) * Tile, firstCol = ulong(group.y) * Tile;
+    // Shift partial tiles in bounds. Only write the non-overlapping suffix.
+    const ulong row = min(firstRow, ulong(p.m - Tile));
+    const ulong col = min(firstCol, ulong(p.n - Tile));
+    const ulong ldc = p.outputStrides[1];
+    gemmSimd<Tile / 8, false, T, Fragment>(lhs, rhs, scratch, Tile, p, row, col);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = lane; i < Tile * Tile; i += 32) {
+        const ulong r = row + i % Tile, c = col + i / Tile;
+        if (r < firstRow || c < firstCol) continue;
+        float value = scratch[i];
+        for (ulong k = p.k - p.k % 8; k < p.k; ++k) {
+            const ulong ai = p.transposeLhs ? r * p.lhsStrides[1] + k
+                                            : k * p.lhsStrides[1] + r;
+            const ulong bi = p.transposeRhs ? k * p.rhsStrides[1] + c
+                                            : c * p.rhsStrides[1] + k;
+            value += float(lhs[ai]) * float(rhs[bi]);
+        }
+        gemmWrite(out + c * ldc + r, value, p);
+    }
 }
 
-DEFINE_SIMD_GEMM(8)
-DEFINE_SIMD_GEMM(16)
-DEFINE_SIMD_GEMM(32)
+// Keep the common aligned FP32 path free of scratch storage and edge logic.
+#define DEFINE_DIRECT_GEMM(TILE)                                             \
+kernel void gemm_direct_##TILE(const device float* lhs [[buffer(0)]],        \
+    const device float* rhs [[buffer(1)]], device float* out [[buffer(2)]],  \
+    constant GemmParams& p [[buffer(3)]], uint3 group [[threadgroup_position_in_grid]]) {\
+    if (group.z) {                                                           \
+        const ulong b2 = group.z % p.outputDims[2];                          \
+        const ulong b3 = group.z / p.outputDims[2];                          \
+        lhs += gemmBatchOffset(p.lhsDims, p.lhsStrides, b2, b3);             \
+        rhs += gemmBatchOffset(p.rhsDims, p.rhsStrides, b2, b3);             \
+        out += gemmBatchOffset(p.outputDims, p.outputStrides, b2, b3);       \
+    }                                                                        \
+    const ulong row = ulong(group.x) * TILE, col = ulong(group.y) * TILE;    \
+    const ulong ldc = p.m;                                                   \
+    gemmSimd<TILE / 8, true, float, simdgroup_float8x8>(                     \
+        lhs, rhs, out + col * ldc + row, ldc, p, row, col);                  \
+}
+DEFINE_DIRECT_GEMM(8)
+DEFINE_DIRECT_GEMM(16)
+DEFINE_DIRECT_GEMM(32)
+#undef DEFINE_DIRECT_GEMM
+
+#define DEFINE_SIMD_GEMM(T, TILE)                                            \
+kernel void gemm_##T##_simd_##TILE(const device T* lhs [[buffer(0)]],        \
+    const device T* rhs [[buffer(1)]], device T* out [[buffer(2)]],          \
+    constant GemmParams& p [[buffer(3)]], uint3 group [[threadgroup_position_in_grid]],\
+    uint lane [[thread_index_in_threadgroup]]) {                             \
+    threadgroup float scratch[TILE * TILE];                                  \
+    gemmBlock<TILE, T, simdgroup_##T##8x8>(lhs, rhs, out, p, group, lane, scratch);\
+}
+
+DEFINE_SIMD_GEMM(float, 8)
+DEFINE_SIMD_GEMM(float, 16)
+DEFINE_SIMD_GEMM(float, 32)
+DEFINE_SIMD_GEMM(half, 8)
+DEFINE_SIMD_GEMM(half, 16)
+DEFINE_SIMD_GEMM(half, 32)
 #undef DEFINE_SIMD_GEMM
+
+template<typename T>
+inline void gemv(const device T* lhs, const device T* rhs, device T* out,
+                 constant GemmParams& p, uint3 group, uint2 tid,
+                 threadgroup float* partial) {
+    const ulong b2 = group.z % p.outputDims[2], b3 = group.z / p.outputDims[2];
+    lhs += gemmBatchOffset(p.lhsDims, p.lhsStrides, b2, b3);
+    rhs += gemmBatchOffset(p.rhsDims, p.rhsStrides, b2, b3);
+    out += gemmBatchOffset(p.outputDims, p.outputStrides, b2, b3);
+    const ulong lda = p.lhsStrides[1], inc = p.transposeRhs ? p.rhsStrides[1] : 1;
+    float sum = 0;
+    if (p.transposeLhs) {
+        // One SIMD group per contiguous dot product.
+        const ulong row = ulong(group.x) * 8 + tid.y;
+        if (row >= p.m) return;
+        for (ulong k = tid.x; k < p.k; k += 32)
+            sum += float(lhs[row * lda + k]) * float(rhs[k * inc]);
+        sum = simd_sum(sum);
+        if (!tid.x) gemmWrite(out + row, sum, p);
+    } else {
+        // Adjacent lanes read adjacent rows. Split columns over eight groups.
+        const ulong row = ulong(group.x) * 32 + tid.x;
+        if (row < p.m)
+            for (ulong k = tid.y; k < p.k; k += 8)
+                sum += float(lhs[k * lda + row]) * float(rhs[k * inc]);
+        partial[tid.y * 32 + tid.x] = sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!tid.y && row < p.m) {
+            for (uint i = 1; i < 8; ++i) sum += partial[i * 32 + tid.x];
+            gemmWrite(out + row, sum, p);
+        }
+    }
+}
+
+#define DEFINE_GEMV(T)                                                       \
+kernel void gemv_##T(const device T* lhs [[buffer(0)]],                      \
+    const device T* rhs [[buffer(1)]], device T* out [[buffer(2)]],          \
+    constant GemmParams& p [[buffer(3)]], uint3 group [[threadgroup_position_in_grid]],\
+    uint3 tid [[thread_position_in_threadgroup]]) {                          \
+    threadgroup float partial[256];                                          \
+    gemv(lhs, rhs, out, p, group, tid.xy, partial);                          \
+}
+DEFINE_GEMV(float)
+DEFINE_GEMV(half)
+#undef DEFINE_GEMV
 #endif
 
 constant uint GEMM_TILE_M = 16;
 constant uint GEMM_TILE_N = 16;
 constant uint GEMM_TILE_K = 16;
 
-template<typename T>
+template<typename T, typename Accum>
 inline void gemmTiledImpl(
     const device T* lhs, const device T* rhs, device T* output,
-    constant GemmParams& p, threadgroup T* lhsTile, threadgroup T* rhsTile,
+    constant GemmParams& p, threadgroup Accum* lhsTile, threadgroup Accum* rhsTile,
     const uint3 tid, const uint3 group) {
     const ulong row = ulong(group.x) * GEMM_TILE_M + tid.x;
     const ulong col = ulong(group.y) * GEMM_TILE_N + tid.y;
@@ -261,7 +376,7 @@ inline void gemmTiledImpl(
     const long rhsBatch = long(rhsB2) * p.rhsStrides[2] +
                           long(rhsB3) * p.rhsStrides[3];
     const uint linearThread = tid.y * GEMM_TILE_M + tid.x;
-    T accum = T(0);
+    Accum accum = Accum(0);
 
     for (uint kBase = 0; kBase < p.k; kBase += GEMM_TILE_K) {
         const uint lhsRow = p.transposeLhs
@@ -319,25 +434,27 @@ inline void gemmTiledImpl(
                                  long(col) * p.outputStrides[1] +
                                  long(batch2) * p.outputStrides[2] +
                                  long(batch3) * p.outputStrides[3];
-        output[outputIndex] = gemmScale(
-            accum, output[outputIndex], p.alphaReal, p.alphaImag, p.betaReal,
-            p.betaImag);
+        const Accum old = p.betaReal == 0 && p.betaImag == 0
+                              ? Accum(0) : Accum(output[outputIndex]);
+        output[outputIndex] = T(gemmScale(accum, old, p.alphaReal, p.alphaImag,
+                                          p.betaReal, p.betaImag));
     }
 }
 
-#define DEFINE_GEMM_TILED_KERNEL(NAME, TYPE)                                \
+#define DEFINE_GEMM_TILED_KERNEL(NAME, TYPE, ACCUM)                          \
 kernel void NAME(const device TYPE* lhs [[buffer(0)]],                      \
                  const device TYPE* rhs [[buffer(1)]],                      \
                  device TYPE* output [[buffer(2)]],                         \
                  constant GemmParams& p [[buffer(3)]],                      \
-                 threadgroup TYPE* lhsTile [[threadgroup(0)]],              \
-                 threadgroup TYPE* rhsTile [[threadgroup(1)]],              \
+                 threadgroup ACCUM* lhsTile [[threadgroup(0)]],              \
+                 threadgroup ACCUM* rhsTile [[threadgroup(1)]],              \
                  uint3 tid [[thread_position_in_threadgroup]],              \
                  uint3 group [[threadgroup_position_in_grid]]) {            \
     gemmTiledImpl(lhs, rhs, output, p, lhsTile, rhsTile, tid, group);       \
 }
 
-DEFINE_GEMM_TILED_KERNEL(gemm_float, float)
-DEFINE_GEMM_TILED_KERNEL(gemm_cfloat, float2)
+DEFINE_GEMM_TILED_KERNEL(gemm_float, float, float)
+DEFINE_GEMM_TILED_KERNEL(gemm_half, half, float)
+DEFINE_GEMM_TILED_KERNEL(gemm_cfloat, float2, float2)
 
 #undef DEFINE_GEMM_TILED_KERNEL

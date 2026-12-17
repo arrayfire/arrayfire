@@ -188,28 +188,37 @@ void launchMetalGemm(
                  AF_ERR_RUNTIME);
     }
 
-    const bool useSimd =
-        type == f32 && !p.transposeLhs && !p.transposeRhs &&
-        alphaReal == 1.0f && betaReal == 0.0f &&
-        outputDims[2] == 1 && outputDims[3] == 1 &&
-        lhsStrides[0] == 1 && lhsStrides[1] == p.m &&
-        rhsStrides[0] == 1 && rhsStrides[1] == p.k &&
-        outputStrides[0] == 1 && outputStrides[1] == p.m &&
-        p.m % 8 == 0 && p.n % 8 == 0 && p.k % 8 == 0 &&
-        metalDevice()->supportsFamily(MTL::GPUFamilyApple7);
+    const bool dense = (type == f32 || type == f16) &&
+                       lhsStrides[0] == 1 && rhsStrides[0] == 1 &&
+                       outputStrides[0] == 1 && lhsStrides[1] > 0 &&
+                       rhsStrides[1] > 0 && outputStrides[1] > 0 &&
+                       metalDevice()->supportsFamily(MTL::GPUFamilyApple7);
+    const bool useGemv = dense && p.n == 1 && p.k >= 32;
+    const bool useSimd = dense && p.m >= 8 && p.n >= 8 && p.k >= 8;
+    const size_t batches = outputDims[2] * outputDims[3];
     const char* name = gemmFunctionName(type);
     uint32_t simdTile = 8;
-    if (useSimd) {
+    if (useGemv) {
+        name = type == f16 ? "gemv_half" : "gemv_float";
+    } else if (useSimd) {
         // Keep enough independent groups for smaller output matrices.
         const uint64_t area = uint64_t(p.m) * p.n;
-        if (area >= 256 * 256 && p.m % 32 == 0 && p.n % 32 == 0) {
+        if (area >= 256 * 256 && p.m >= 32 && p.n >= 32) {
             simdTile = 32;
-            name = "gemm_float_simd_32";
-        } else if (area >= 128 * 128 && p.m % 16 == 0 && p.n % 16 == 0) {
+            name = type == f16 ? "gemm_half_simd_32" : "gemm_float_simd_32";
+        } else if (area >= 128 * 128 && p.m >= 16 && p.n >= 16) {
             simdTile = 16;
-            name = "gemm_float_simd_16";
+            name = type == f16 ? "gemm_half_simd_16" : "gemm_float_simd_16";
         } else {
-            name = "gemm_float_simd_8";
+            name = type == f16 ? "gemm_half_simd_8" : "gemm_float_simd_8";
+        }
+        if (type == f32 && !p.transposeLhs && !p.transposeRhs &&
+            alphaReal == 1 && betaReal == 0 && p.k % 8 == 0 &&
+            lhsStrides[1] == p.m && rhsStrides[1] == p.k &&
+            outputStrides[1] == p.m &&
+            p.m % simdTile == 0 && p.n % simdTile == 0) {
+            name = simdTile == 32 ? "gemm_direct_32" :
+                   simdTile == 16 ? "gemm_direct_16" : "gemm_direct_8";
         }
     }
     auto* pipeline = metalPipeline(name);
@@ -218,9 +227,15 @@ void launchMetalGemm(
     encoder->setBuffer(rhs.buffer, rhs.offset, 1);
     encoder->setBuffer(output.buffer, output.offset, 2);
     encoder->setBytes(&p, sizeof(p), 3);
-    if (useSimd) {
+    if (useGemv) {
+        const size_t rows = p.transposeLhs ? 8 : 32;
         encoder->dispatchThreadgroups(
-            MTL::Size(p.m / simdTile, p.n / simdTile, 1),
+            MTL::Size((size_t(p.m) + rows - 1) / rows, 1, batches),
+            MTL::Size(32, 8, 1));
+    } else if (useSimd) {
+        encoder->dispatchThreadgroups(
+            MTL::Size((size_t(p.m) + simdTile - 1) / simdTile,
+                      (size_t(p.n) + simdTile - 1) / simdTile, batches),
             MTL::Size(pipeline->threadExecutionWidth(), 1, 1));
     } else {
         constexpr NS::UInteger tile = 16;
