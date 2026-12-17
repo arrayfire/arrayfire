@@ -227,6 +227,8 @@ void checkAndMigrate(Array<T> &arr) {
 
     MTL::Buffer *staging = nullptr;
     try {
+        // An imported owner can itself have a non-contiguous layout.
+        if (!arr.isLinear()) arr = copyArray<T>(arr);
         MTL::Buffer *source = arr.device();
         const size_t bytes =
             static_cast<size_t>(arr.elements()) * sizeof(T);
@@ -244,13 +246,16 @@ void checkAndMigrate(Array<T> &arr) {
                 AF_ERROR("Could not stage a Metal array for migration",
                          AF_ERR_RUNTIME);
             }
-            getQueue().sync();
             sourceContents = staging->contents();
         }
+        // Shared memory still requires completion of pending GPU writes.
+        getQueue().sync();
 
         setDevice(destinationDevice);
         auto migrated = memAlloc<T>(arr.elements());
         if (bytes) {
+            // The allocator can return a buffer still in use on this queue.
+            getQueue().sync();
             void *destinationContents = migrated->contents();
             if (!destinationContents || !sourceContents) {
                 if (staging) {
