@@ -33,7 +33,7 @@ struct ReduceByKeyParams {
     long outputStrides[4];
     ulong inputDims[4];
     long inputStrides[4];
-    long keyStride;
+    uint parallel;
     uint dimension;
     uint operation;
     uint nReduced;
@@ -301,89 +301,117 @@ REDUCE_BOOL(reduce_short_bool, short)
 REDUCE_BOOL(reduce_ushort_bool, ushort)
 REDUCE_BOOL(reduce_half_bool, half)
 
-#define DEFINE_REDUCE_BY_KEY_COMPACT(NAME, KEY_TYPE)                         \
-kernel void NAME(const device KEY_TYPE* input [[buffer(0)]],                 \
-                 device KEY_TYPE* output [[buffer(1)]],                      \
-                 device int* count [[buffer(2)]],                            \
-                 constant ReduceByKeyCompactParams& p [[buffer(3)]],         \
-                 uint gid [[thread_position_in_grid]]) {                     \
-    if (gid != 0 || p.length == 0) return;                                   \
-    uint outputIndex = 0;                                                    \
-    KEY_TYPE current = input[0];                                             \
-    for (ulong i = 1; i < p.length; ++i) {                                  \
-        const KEY_TYPE next = input[long(i) * p.inputStride];                \
-        if (next != current) {                                               \
-            output[outputIndex++] = current;                                 \
-            current = next;                                                  \
-        }                                                                    \
-    }                                                                        \
-    output[outputIndex] = current;                                           \
-    count[0] = int(outputIndex + 1);                                         \
+// Mark run starts independently. A prefix scan assigns each run its output index.
+#define DEFINE_REDUCE_BY_KEY_COMPACT(NAME, KEY_TYPE)                          \
+kernel void NAME##_small(const device KEY_TYPE* input [[buffer(0)]],          \
+                         device KEY_TYPE* output [[buffer(1)]],               \
+                         device uint* offsets [[buffer(2)]],                  \
+                         constant ReduceByKeyCompactParams& p [[buffer(3)]]) {\
+    uint count = 0;                                                           \
+    for (uint i = 0; i < p.length; ++i) {                                     \
+        const KEY_TYPE key = input[long(i) * p.inputStride];                  \
+        if (!i || key != input[long(i - 1) * p.inputStride]) {                \
+            output[count] = key;                                              \
+            offsets[count++] = i;                                             \
+        }                                                                     \
+    }                                                                         \
+    offsets[p.length] = count;                                                \
+}                                                                             \
+kernel void NAME(const device KEY_TYPE* input [[buffer(0)]],                  \
+                 device uint* output [[buffer(1)]],                           \
+                 constant ReduceByKeyCompactParams& p [[buffer(2)]],          \
+                 uint gid [[thread_position_in_grid]]) {                      \
+    if (ulong(gid) >= p.length) return;                                       \
+    output[gid] = gid == 0 ||                                                 \
+        input[long(gid) * p.inputStride] !=                                   \
+        input[(long(gid) - 1) * p.inputStride] ? 1u : 0u;                     \
+}                                                                             \
+kernel void NAME##_scatter(                                                   \
+    const device KEY_TYPE* input [[buffer(0)]],                               \
+    const device uint* prefix [[buffer(1)]],                                  \
+    device KEY_TYPE* output [[buffer(2)]],                                    \
+    constant ReduceByKeyCompactParams& p [[buffer(3)]],                       \
+    uint gid [[thread_position_in_grid]]) {                                   \
+    if (ulong(gid) >= p.length) return;                                       \
+    if (gid == 0 || prefix[gid] != prefix[gid - 1])                           \
+        output[prefix[gid] - 1] = input[long(gid) * p.inputStride];           \
+}                                                                             \
+kernel void NAME##_offsets(                                                   \
+    const device KEY_TYPE* input [[buffer(0)]],                               \
+    const device uint* prefix [[buffer(1)]],                                  \
+    device uint* output [[buffer(2)]],                                        \
+    constant ReduceByKeyCompactParams& p [[buffer(3)]],                       \
+    uint gid [[thread_position_in_grid]]) {                                   \
+    if (ulong(gid) >= p.length) return;                                       \
+    if (gid == 0 || prefix[gid] != prefix[gid - 1])                           \
+        output[prefix[gid] - 1] = gid;                                        \
+    if (gid + 1 == p.length) output[p.length] = prefix[gid];                  \
 }
 
 DEFINE_REDUCE_BY_KEY_COMPACT(reduce_by_key_compact_int, int)
 DEFINE_REDUCE_BY_KEY_COMPACT(reduce_by_key_compact_uint, uint)
 
-#define DEFINE_REDUCE_BY_KEY(NAME, KEY_TYPE, INPUT_TYPE, OUTPUT_TYPE,        \
-                             COMPUTE_TYPE, ONE, MINIMUM, MAXIMUM)            \
-kernel void NAME(const device KEY_TYPE* keys [[buffer(0)]],                  \
-                 const device INPUT_TYPE* input [[buffer(1)]],               \
-                 device OUTPUT_TYPE* output [[buffer(2)]],                   \
-                 constant ReduceByKeyParams& p [[buffer(3)]],                \
-                 uint gid [[thread_position_in_grid]]) {                     \
-    ulong sliceCount = 1;                                                    \
-    for (uint d = 0; d < 4; ++d)                                            \
-        if (d != p.dimension) sliceCount *= p.inputDims[d];                  \
-    if (gid >= sliceCount) return;                                           \
-    ulong q = gid;                                                           \
-    long inputBase = 0;                                                      \
-    long outputBase = 0;                                                     \
-    for (uint d = 0; d < 4; ++d) {                                          \
-        if (d == p.dimension) continue;                                      \
-        const ulong coordinate = q % p.inputDims[d];                         \
-        q /= p.inputDims[d];                                                 \
-        inputBase += long(coordinate) * p.inputStrides[d];                   \
-        outputBase += long(coordinate) * p.outputStrides[d];                 \
-    }                                                                        \
-    COMPUTE_TYPE result = COMPUTE_TYPE(0);                                   \
-    if (p.operation == REDUCE_MUL || p.operation == REDUCE_AND)              \
+// Each group reduces one run in one value slice. Lanes cooperate even when
+// the entire key vector belongs to a single run.
+#define DEFINE_REDUCE_BY_KEY(NAME, KEY_TYPE, INPUT_TYPE, OUTPUT_TYPE,         \
+                             COMPUTE_TYPE, ONE, MINIMUM, MAXIMUM)             \
+kernel void NAME(const device uint* offsets [[buffer(0)]],                    \
+                 const device INPUT_TYPE* input [[buffer(1)]],                \
+                 device OUTPUT_TYPE* output [[buffer(2)]],                    \
+                 constant ReduceByKeyParams& p [[buffer(3)]],                 \
+                 uint group [[threadgroup_position_in_grid]],                \
+                 uint gid [[thread_position_in_grid]],                        \
+                 uint tid [[thread_index_in_threadgroup]]) {                  \
+    threadgroup COMPUTE_TYPE values[256];                                     \
+    const uint run = p.parallel ? group : gid;                              \
+    const uint segment = run % p.nReduced;                                    \
+    const uint lane = p.parallel ? tid : 0;                                   \
+    ulong q = run / p.nReduced;                                               \
+    long inputBase = 0, outputBase = 0;                                       \
+    for (uint d = 0; d < 4; ++d) {                                            \
+        if (d == p.dimension) continue;                                       \
+        const ulong coordinate = q % p.inputDims[d];                          \
+        q /= p.inputDims[d];                                                  \
+        inputBase += long(coordinate) * p.inputStrides[d];                    \
+        outputBase += long(coordinate) * p.outputStrides[d];                  \
+    }                                                                         \
+    COMPUTE_TYPE result = COMPUTE_TYPE(0);                                    \
+    if (p.operation == REDUCE_MUL || p.operation == REDUCE_AND)               \
         result = (ONE);                                                       \
-    if (p.operation == REDUCE_MIN) result = (MINIMUM);                       \
-    if (p.operation == REDUCE_MAX) result = (MAXIMUM);                       \
-    uint keyIndex = 0;                                                       \
-    KEY_TYPE currentKey = keys[0];                                           \
-    const ulong length = p.inputDims[p.dimension];                           \
-    for (ulong i = 0; i < length; ++i) {                                    \
-        const KEY_TYPE key = keys[long(i) * p.keyStride];                    \
-        if (i != 0 && key != currentKey) {                                   \
-            output[outputBase + long(keyIndex) *                             \
-                                  p.outputStrides[p.dimension]] =            \
-                OUTPUT_TYPE(result);                                         \
-            ++keyIndex;                                                      \
-            currentKey = key;                                                \
-            result = COMPUTE_TYPE(0);                                        \
-            if (p.operation == REDUCE_MUL || p.operation == REDUCE_AND)      \
-                result = (ONE);                                               \
-            if (p.operation == REDUCE_MIN) result = (MINIMUM);               \
-            if (p.operation == REDUCE_MAX) result = (MAXIMUM);               \
-        }                                                                    \
-        const long inputIndex =                                              \
-            inputBase + long(i) * p.inputStrides[p.dimension];               \
-        REDUCE_VALUE(INPUT_TYPE, COMPUTE_TYPE, inputIndex, MINIMUM, MAXIMUM) \
-        result = reduceCombine(result, value, p.operation);                  \
-    }                                                                        \
-    if (keyIndex < p.nReduced)                                               \
-        output[outputBase + long(keyIndex) *                                 \
-                              p.outputStrides[p.dimension]] =                \
-            OUTPUT_TYPE(result);                                             \
+    if (p.operation == REDUCE_MIN) result = (MINIMUM);                        \
+    if (p.operation == REDUCE_MAX) result = (MAXIMUM);                        \
+    const ulong start = offsets[segment];                                     \
+    const ulong end = segment + 1 < p.nReduced ? offsets[segment + 1] :       \
+                      p.inputDims[p.dimension];                               \
+    for (ulong i = start + lane; i < end; i += (p.parallel ? 256 : 1)) {      \
+        const long inputIndex = inputBase + long(i) *                         \
+                                p.inputStrides[p.dimension];                  \
+        REDUCE_VALUE(INPUT_TYPE, COMPUTE_TYPE, inputIndex, MINIMUM, MAXIMUM)  \
+        result = reduceCombine(result, value, p.operation);                   \
+    }                                                                         \
+    if (!p.parallel) {                                                        \
+        output[outputBase + long(segment) * p.outputStrides[p.dimension]] =   \
+            OUTPUT_TYPE(result);                                              \
+        return;                                                               \
+    }                                                                         \
+    values[lane] = result;                                                    \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                          \
+    for (uint stride = 128; stride > 0; stride >>= 1) {                       \
+        if (lane < stride)                                                    \
+            values[lane] = reduceCombine(values[lane], values[lane + stride], p.operation);\
+        threadgroup_barrier(mem_flags::mem_threadgroup);                      \
+    }                                                                         \
+    if (lane == 0)                                                            \
+        output[outputBase + long(segment) * p.outputStrides[p.dimension]] =   \
+            OUTPUT_TYPE(values[0]);                                           \
 }
 
-#define REDUCE_BY_KEY_PAIR(INPUT_NAME, OUTPUT_NAME, INPUT_TYPE, OUTPUT_TYPE, \
-                           COMPUTE_TYPE, ONE, MINIMUM, MAXIMUM)              \
-    DEFINE_REDUCE_BY_KEY(reduce_by_key_int_##INPUT_NAME##_##OUTPUT_NAME,     \
+#define REDUCE_BY_KEY_PAIR(INPUT_NAME, OUTPUT_NAME, INPUT_TYPE, OUTPUT_TYPE,  \
+                           COMPUTE_TYPE, ONE, MINIMUM, MAXIMUM)               \
+    DEFINE_REDUCE_BY_KEY(reduce_by_key_int_##INPUT_NAME##_##OUTPUT_NAME,      \
                          int, INPUT_TYPE, OUTPUT_TYPE, COMPUTE_TYPE, ONE,     \
-                         MINIMUM, MAXIMUM)                                   \
-    DEFINE_REDUCE_BY_KEY(reduce_by_key_uint_##INPUT_NAME##_##OUTPUT_NAME,    \
+                         MINIMUM, MAXIMUM)                                    \
+    DEFINE_REDUCE_BY_KEY(reduce_by_key_uint_##INPUT_NAME##_##OUTPUT_NAME,     \
                          uint, INPUT_TYPE, OUTPUT_TYPE, COMPUTE_TYPE, ONE,    \
                          MINIMUM, MAXIMUM)
 

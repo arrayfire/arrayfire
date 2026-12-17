@@ -49,7 +49,15 @@ void reduce_by_key(Array<Tk> &keys_out, Array<To> &vals_out,
     dim4 ovdims = vals.dims();
 
     Array<Tk> fullsz_okeys = createEmptyArray<Tk>(okdims);
-    Array<int> reducedCount = createEmptyArray<int>(1);
+    if (!okdims[0]) {
+        ovdims[dim] = 0;
+        keys_out = fullsz_okeys;
+        vals_out = createEmptyArray<To>(ovdims);
+        return;
+    }
+    // Reuse the run flags for offsets after scanning. Store the count last.
+    Array<uint> prefix = createEmptyArray<uint>(okdims);
+    Array<uint> offsets = createEmptyArray<uint>(okdims[0] + 1);
     const af_dtype keyType =
         static_cast<af_dtype>(af::dtype_traits<Tk>::af_type);
     const af_dtype inputType =
@@ -60,9 +68,9 @@ void reduce_by_key(Array<Tk> &keys_out, Array<To> &vals_out,
         AF_ERROR("Types are not supported by the Metal reduce-by-key kernel",
                  AF_ERR_NOT_SUPPORTED);
     getQueue().enqueueNative(kernel::reduceByKeyCompactMetal<Tk>, fullsz_okeys,
-                             reducedCount, keys);
+                             prefix, offsets, keys);
     getQueue().sync();
-    const int n_reduced = reducedCount.getHostPtr()[0];
+    const int n_reduced = static_cast<int>(offsets.getHostPtr()[okdims[0]]);
 
     okdims[0]   = n_reduced;
     ovdims[dim] = n_reduced;
@@ -76,7 +84,7 @@ void reduce_by_key(Array<Tk> &keys_out, Array<To> &vals_out,
     Array<To> ovals = createEmptyArray<To>(ovdims);
 
     getQueue().enqueueNative(kernel::reduceByKeyMetal<op, Ti, Tk, To>, ovals,
-                             keys, vals, dim, n_reduced, change_nan, nanval);
+                             offsets, vals, dim, n_reduced, change_nan, nanval);
 
     keys_out = okeys;
     vals_out = ovals;

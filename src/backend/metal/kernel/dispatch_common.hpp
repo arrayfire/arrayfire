@@ -369,7 +369,7 @@ struct ReduceByKeyParams {
     int64_t outputStrides[4];
     uint64_t inputDims[4];
     int64_t inputStrides[4];
-    int64_t keyStride;
+    uint32_t parallel;
     uint32_t dimension;
     uint32_t operation;
     uint32_t nReduced;

@@ -13,6 +13,7 @@
 #include <err_metal.hpp>
 #include <kernel/dispatch_common.hpp>
 #include <kernel/metal_runtime.hpp>
+#include <kernel/scan.hpp>
 #include <Param.hpp>
 #include <platform.hpp>
 
@@ -1373,21 +1374,47 @@ void launchMetalReduce(
 }
 
 void launchMetalReduceByKeyCompact(
-    BufferParam outputKeys, const size_t outputBytes, BufferParam count,
-    BufferParam inputKeys, const size_t inputBytes, const af::dim4& keyDims,
+    BufferParam outputKeys, BufferParam prefix,
+    BufferParam offsets, BufferParam inputKeys, const af::dim4& keyDims,
     const af::dim4& keyStrides, const af_dtype keyType) {
+    const size_t length = static_cast<size_t>(keyDims[0]);
+    if (!length) return;
+    if (length > static_cast<size_t>(std::numeric_limits<int>::max()))
+        AF_ERROR("Metal reduce-by-key length exceeds supported size", AF_ERR_SIZE);
     ReduceByKeyCompactParams p{};
-    p.length      = static_cast<uint64_t>(keyDims[0]);
+    p.length = length;
     p.inputStride = static_cast<int64_t>(keyStrides[0]);
-    launchInputTwoOutputKernel(
-        outputKeys, count, outputBytes, inputKeys, inputBytes, 1, &p, sizeof(p),
-        reduceByKeyCompactFunctionName(keyType), "reduce-by-key compaction");
+    const char* name = reduceByKeyCompactFunctionName(keyType);
+    if (!name) AF_ERROR("Unsupported Metal key type", AF_ERR_NOT_SUPPORTED);
+    // A single short pass avoids the scan and scatter launch costs.
+    if (length <= 4096) {
+        const std::string small = std::string(name) + "_small";
+        launchInputTwoOutputKernel(outputKeys, offsets, length * sizeof(uint32_t),
+                                   inputKeys, sizeof(uint32_t), 1, &p, sizeof(p),
+                                   small.c_str(), "reduce-by-key compact");
+        return;
+    }
+    const std::string scatterName = std::string(name) + "_scatter";
+    const std::string offsetsName = std::string(name) + "_offsets";
+    const af::dim4 flatDims(length);
+    const af::dim4 flatStrides(1, length, length, length);
+    const size_t bytes = length * sizeof(uint32_t);
+    launchSingleInputKernel(offsets, bytes, flatDims, inputKeys, sizeof(uint32_t),
+                            &p, sizeof(p), name, "reduce-by-key flags");
+    launchMetalScan(prefix, bytes, flatDims, flatStrides, offsets,
+                    sizeof(uint32_t), flatStrides, 0, u32, u32, 0, true);
+    launchTwoInputKernel(outputKeys, bytes, inputKeys, sizeof(uint32_t), prefix,
+                         bytes, &p, sizeof(p), length, scatterName.c_str(),
+                         "reduce-by-key scatter");
+    launchTwoInputKernel(offsets, bytes, inputKeys, sizeof(uint32_t), prefix,
+                         bytes, &p, sizeof(p), length, offsetsName.c_str(),
+                         "reduce-by-key offsets");
 }
 
 void launchMetalReduceByKey(
     BufferParam output, const size_t outputBytes,
     const af::dim4& outputDims, const af::dim4& outputStrides,
-    BufferParam keys, const size_t keyBytes, const af::dim4& keyStrides,
+    BufferParam offsets,
     BufferParam input, const size_t inputBytes, const af::dim4& inputDims,
     const af::dim4& inputStrides, const int dimension,
     const uint32_t operation, const int nReduced, const bool changeNan,
@@ -1400,7 +1427,6 @@ void launchMetalReduceByKey(
         p.inputDims[i]     = static_cast<uint64_t>(inputDims[i]);
         p.inputStrides[i]  = static_cast<int64_t>(inputStrides[i]);
     }
-    p.keyStride = static_cast<int64_t>(keyStrides[0]);
     p.dimension = static_cast<uint32_t>(dimension);
     p.operation = operation;
     p.nReduced  = static_cast<uint32_t>(nReduced);
@@ -1409,10 +1435,44 @@ void launchMetalReduceByKey(
     const size_t slices =
         static_cast<size_t>(outputDims.elements()) /
         static_cast<size_t>(std::max(nReduced, 1));
-    launchTwoInputKernel(
-        output, outputBytes, keys, keyBytes, input, inputBytes, &p, sizeof(p),
-        slices, reduceByKeyFunctionName(keyType, inputType, outputType),
-        "reduce-by-key");
+    if (!nReduced || !slices) return;
+    if (slices > std::numeric_limits<uint32_t>::max() /
+                     static_cast<size_t>(nReduced))
+        AF_ERROR("Metal reduce-by-key grid exceeds supported size", AF_ERR_SIZE);
+    const char* name = reduceByKeyFunctionName(keyType, inputType, outputType);
+    if (!name) AF_ERROR("Unsupported Metal reduce-by-key type", AF_ERR_NOT_SUPPORTED);
+    const bool shortRuns = static_cast<uint64_t>(nReduced) * 32 >=
+                           static_cast<uint64_t>(inputDims[dimension]);
+    p.parallel = !shortRuns;
+    if (shortRuns) {
+        launchTwoInputKernel(output, outputBytes, offsets, sizeof(uint32_t), input,
+                             inputBytes, &p, sizeof(p), slices * nReduced,
+                             name, "reduce-by-key");
+        return;
+    }
+    auto* pipeline = metalPipeline(name);
+    if (pipeline->maxTotalThreadsPerThreadgroup() < 256)
+        AF_ERROR("Metal reduce-by-key requires 256 threads", AF_ERR_NOT_SUPPORTED);
+    auto commandBuffer = NS::RetainPtr(metalCommandQueue()->commandBuffer());
+    auto encoder = commandBuffer
+                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
+                       : nullptr;
+    if (!commandBuffer || !encoder)
+        AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
+    encoder->setComputePipelineState(pipeline);
+    encoder->setBuffer(offsets.buffer, offsets.offset, 0);
+    encoder->setBuffer(input.buffer, input.offset, 1);
+    encoder->setBuffer(output.buffer, output.offset, 2);
+    encoder->setBytes(&p, sizeof(p), 3);
+    encoder->dispatchThreadgroups(MTL::Size(slices * nReduced, 1, 1),
+                                  MTL::Size(256, 1, 1));
+    encoder->endEncoding();
+    submitCommandBuffer(commandBuffer.get());
+    if (commandBuffer->status() == MTL::CommandBufferStatusError) {
+        const std::string message = metalErrorDescription(
+            commandBuffer->error(), "Metal reduce-by-key dispatch failed");
+        AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
+    }
 }
 
 bool supportsMetalIReduce(const af_dtype type) noexcept {
