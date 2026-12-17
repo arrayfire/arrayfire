@@ -19,55 +19,79 @@ struct TopKParams {
     uint ascending;
 };
 
-#define DEFINE_TOPK(NAME, TYPE)                                               \
+// Each lane owns a stripe. After emitting a winner, only its owner needs
+// to search again. Break ties by original index for stable min and max.
+template<typename T>
+inline bool topKBefore(T a, uint ai, T b, uint bi, bool ascending) {
+    if (ai == UINT_MAX) return false;
+    if (bi == UINT_MAX) return true;
+    // Place NaNs after numeric values and preserve their input order.
+    if (a != a) return b != b && ai < bi;
+    if (b != b) return true;
+    if (a == b) return ai < bi;
+    return ascending ? a < b : a > b;
+}
+
+template<typename T>
+inline void selectTopK(const device T* input, device T* values,
+                       device uint* indices, constant TopKParams& p,
+                       uint vector, uint lane, uint width,
+                       threadgroup T* best, threadgroup uint* positions) {
+    ulong y = vector % p.inputDims[1];
+    ulong q = vector / p.inputDims[1];
+    ulong z = q % p.inputDims[2], w = q / p.inputDims[2];
+    ulong base = y * p.inputStrides[1] + z * p.inputStrides[2] +
+                 w * p.inputStrides[3];
+    ulong out = y * p.outputStrides[1] + z * p.outputStrides[2] +
+                w * p.outputStrides[3];
+    T candidate = T(0);
+    uint index = UINT_MAX;
+    for (uint rank = 0; rank < p.k; ++rank) {
+        if (rank == 0 || index == positions[0]) {
+            const T previous = candidate;
+            const uint previousIndex = index;
+            index = UINT_MAX;
+            for (ulong i = lane; i < p.inputDims[0]; i += width) {
+                T v = input[base + i * p.inputStrides[0]];
+                if (rank && !topKBefore(previous, previousIndex, v, uint(i),
+                                        p.ascending)) continue;
+                if (topKBefore(v, uint(i), candidate, index, p.ascending)) {
+                    candidate = v;
+                    index = uint(i);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        best[lane] = candidate;
+        positions[lane] = index;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint step = width / 2; step; step /= 2) {
+            uint other = lane + step;
+            if (lane < step && topKBefore(best[other], positions[other],
+                                          best[lane], positions[lane], p.ascending)) {
+                best[lane] = best[other];
+                positions[lane] = positions[other];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (lane == 0) {
+            values[out + rank * p.outputStrides[0]] = best[0];
+            indices[out + rank * p.outputStrides[0]] = positions[0];
+        }
+    }
+}
+
+#define DEFINE_TOPK(NAME, TYPE)                                              \
 kernel void NAME(const device TYPE* input [[buffer(0)]],                     \
-                 device TYPE* outputValues [[buffer(1)]],                    \
-                 device uint* outputIndices [[buffer(2)]],                   \
-                 constant TopKParams& params [[buffer(3)]],                  \
-                 uint vector [[thread_position_in_grid]]) {                  \
-    const ulong vectors = params.inputDims[1] * params.inputDims[2] *        \
-                          params.inputDims[3];                               \
-    if (vector >= vectors) return;                                           \
-    ulong q = vector;                                                        \
-    const ulong y = q % params.inputDims[1];                                 \
-    q /= params.inputDims[1];                                                \
-    const ulong z = q % params.inputDims[2];                                 \
-    const ulong w = q / params.inputDims[2];                                 \
-    const ulong inputBase = y * params.inputStrides[1] +                     \
-                            z * params.inputStrides[2] +                     \
-                            w * params.inputStrides[3];                      \
-    const ulong outputBase = y * params.outputStrides[1] +                   \
-                             z * params.outputStrides[2] +                   \
-                             w * params.outputStrides[3];                    \
-    ulong count = 0;                                                         \
-    for (ulong x = 0; x < params.inputDims[0]; ++x) {                        \
-        const TYPE candidate =                                               \
-            input[inputBase + x * params.inputStrides[0]];                   \
-        ulong position = 0;                                                  \
-        while (position < count) {                                           \
-            const TYPE current = outputValues[                               \
-                outputBase + position * params.outputStrides[0]];            \
-            const bool better = params.ascending ? candidate < current       \
-                                                  : candidate > current;     \
-            if (better) break;                                               \
-            ++position;                                                      \
-        }                                                                    \
-        if (position >= params.k) continue;                                  \
-        const ulong last = min(count, params.k - 1);                         \
-        for (ulong move = last; move > position; --move) {                   \
-            outputValues[outputBase + move * params.outputStrides[0]] =      \
-                outputValues[outputBase +                                   \
-                             (move - 1) * params.outputStrides[0]];           \
-            outputIndices[outputBase + move * params.outputStrides[0]] =     \
-                outputIndices[outputBase +                                  \
-                              (move - 1) * params.outputStrides[0]];          \
-        }                                                                    \
-        outputValues[outputBase + position * params.outputStrides[0]] =      \
-            candidate;                                                       \
-        outputIndices[outputBase + position * params.outputStrides[0]] =     \
-            uint(x);                                                         \
-        if (count < params.k) ++count;                                       \
-    }                                                                        \
+                 device TYPE* values [[buffer(1)]],                          \
+                 device uint* indices [[buffer(2)]],                         \
+                 constant TopKParams& p [[buffer(3)]],                       \
+                 uint3 group [[threadgroup_position_in_grid]],               \
+                 uint lane [[thread_index_in_threadgroup]],                  \
+                 uint3 size [[threads_per_threadgroup]]) {                   \
+    threadgroup TYPE best[256];                                              \
+    threadgroup uint positions[256];                                         \
+    selectTopK(input, values, indices, p, group.x, lane, size.x, best, positions); \
 }
 
 DEFINE_TOPK(topk_float, float)

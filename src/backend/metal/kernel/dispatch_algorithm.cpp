@@ -509,10 +509,13 @@ void launchMetalTopK(BufferParam values, BufferParam indices,
 
     const size_t vectors =
         static_cast<size_t>(inputDims[1] * inputDims[2] * inputDims[3]);
-    const auto width =
-        std::min<NS::UInteger>(256, pipeline->maxTotalThreadsPerThreadgroup());
-    encoder->dispatchThreads(MTL::Size(vectors, 1, 1),
-                             MTL::Size(width, 1, 1));
+    NS::UInteger width = 1;
+    while (width < static_cast<NS::UInteger>(inputDims[0]) && width < 256 &&
+           width * 2 <= pipeline->maxTotalThreadsPerThreadgroup()) {
+        width *= 2;
+    }
+    encoder->dispatchThreadgroups(MTL::Size(vectors, 1, 1),
+                                  MTL::Size(width, 1, 1));
     encoder->endEncoding();
     submitCommandBuffer(commandBuffer.get());
 }
