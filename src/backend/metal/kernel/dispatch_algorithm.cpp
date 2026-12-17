@@ -337,32 +337,121 @@ void launchMetalTransform(BufferParam output, const size_t outputBytes,
                          transformFunctionName(type), "transform");
 }
 
+namespace {
+
+struct ParallelSortParams {
+    uint64_t dims[4];
+    uint64_t keyStrides[4];
+    uint64_t valueStrides[4];
+    uint64_t width;
+    uint32_t ascending, dimension, valueSize, inputPacked, outputPacked, tile;
+};
+
+void launchParallelSort(BufferParam keys, const af::dim4& dims,
+                        const af::dim4& keyStrides, BufferParam values,
+                        const af::dim4& valueStrides, size_t valueSize,
+                        size_t keyBytes, int dimension, bool ascending,
+                        af_dtype keyType) {
+    if (!keys.buffer || (valueSize && !values.buffer))
+        AF_ERROR("Could not allocate Metal sort buffers", AF_ERR_NO_MEM);
+    if (dims.elements() == 0) return;
+    const size_t total = static_cast<size_t>(dims.elements());
+    const size_t length = static_cast<size_t>(dims[dimension]);
+    const size_t vectors = total / length;
+    if (valueSize > 16 ||
+        (valueSize && total > std::numeric_limits<size_t>::max() / valueSize))
+        AF_ERROR("Metal sort scratch size overflow", AF_ERR_SIZE);
+    const size_t tiles = (length + 127) / 128;
+    const size_t groups = total / 128 + (total % 128 != 0);
+    if (vectors > std::numeric_limits<uint32_t>::max() / tiles ||
+        groups > std::numeric_limits<uint32_t>::max())
+        AF_ERROR("Metal sort dispatch exceeds grid size", AF_ERR_SIZE);
+
+    auto scratchKeys = NS::TransferPtr(metalDevice()->newBuffer(
+        keyBytes, MTL::ResourceStorageModePrivate));
+    auto scratchValues = NS::TransferPtr(metalDevice()->newBuffer(
+        valueSize ? total * valueSize : 1, MTL::ResourceStorageModePrivate));
+    if (!scratchKeys || !scratchValues)
+        AF_ERROR("Could not allocate Metal sort scratch", AF_ERR_NO_MEM);
+
+    ParallelSortParams params{};
+    for (int i = 0; i < 4; ++i) {
+        params.dims[i] = static_cast<uint64_t>(dims[i]);
+        params.keyStrides[i] = static_cast<uint64_t>(keyStrides[i]);
+        params.valueStrides[i] = static_cast<uint64_t>(valueStrides[i]);
+    }
+    params.ascending = ascending;
+    params.dimension = static_cast<uint32_t>(dimension);
+    params.valueSize = static_cast<uint32_t>(valueSize);
+    if (!valueSize) values = keys;
+    auto* pipeline = metalPipeline(sortFunctionName(keyType));
+    if (pipeline->maxTotalThreadsPerThreadgroup() < 128)
+        AF_ERROR("Metal sort requires 128 threads per threadgroup", AF_ERR_NOT_SUPPORTED);
+    auto commandBuffer = NS::RetainPtr(metalCommandQueue()->commandBuffer());
+    if (!commandBuffer)
+        AF_ERROR("Could not create Metal sort command buffer", AF_ERR_RUNTIME);
+
+    auto encode = [&](BufferParam inKeys, BufferParam inValues,
+                      BufferParam outKeys, BufferParam outValues,
+                      size_t groupCount) {
+        auto encoder = NS::RetainPtr(commandBuffer->computeCommandEncoder());
+        if (!encoder)
+            AF_ERROR("Could not create Metal sort encoder", AF_ERR_RUNTIME);
+        encoder->setComputePipelineState(pipeline);
+        encoder->setBuffer(inKeys.buffer, inKeys.offset, 0);
+        encoder->setBuffer(inValues.buffer, inValues.offset, 1);
+        encoder->setBuffer(outKeys.buffer, outKeys.offset, 2);
+        encoder->setBuffer(outValues.buffer, outValues.offset, 3);
+        encoder->setBytes(&params, sizeof(params), 4);
+        encoder->dispatchThreadgroups(MTL::Size(groupCount, 1, 1),
+                                      MTL::Size(128, 1, 1));
+        encoder->endEncoding();
+    };
+    BufferParam sk{scratchKeys.get(), 0}, sv{scratchValues.get(), 0};
+    params.tile = 1;
+    params.outputPacked = 1;
+    encode(keys, values, sk, sv, vectors * tiles);
+    params.tile = 0;
+    bool packed = true;
+    for (size_t width = 128; width < length; width *= 2) {
+        params.width = width;
+        params.inputPacked = packed;
+        params.outputPacked = !packed;
+        if (packed) encode(sk, sv, keys, values, groups);
+        else encode(keys, values, sk, sv, groups);
+        packed = !packed;
+    }
+    if (packed) {
+        params.width = 0;
+        params.inputPacked = 1;
+        params.outputPacked = 0;
+        encode(sk, sv, keys, values, groups);
+    }
+    submitCommandBuffer(commandBuffer.get());
+}
+
+}  // namespace
+
 bool supportsMetalSort(const af_dtype type) noexcept {
     return sortFunctionName(type) != nullptr;
 }
 
 void launchMetalSort(BufferParam inout, const size_t bytes,
-                     const af::dim4& dims,
-                     const af::dim4& strides, const int dimension,
-                     const bool ascending, const af_dtype type) {
-    SortParams params{};
-    for (int i = 0; i < 4; ++i) {
-        params.dims[i]    = static_cast<uint64_t>(dims[i]);
-        params.strides[i] = static_cast<uint64_t>(strides[i]);
-    }
-    params.ascending = ascending;
-    params.dimension = static_cast<uint32_t>(dimension);
-    launchSingleInputKernel(inout, bytes, dims, inout, bytes, &params,
-                            sizeof(params), sortFunctionName(type), "sort");
+                     const af::dim4& dims, const af::dim4& strides,
+                     const int dimension, const bool ascending,
+                     const af_dtype type) {
+    launchParallelSort(inout, dims, strides, inout, strides, 0,
+                       bytes, dimension, ascending, type);
 }
 
 bool supportsMetalSortByKey(const af_dtype keyType,
                             const af_dtype valueType) noexcept {
-    return sortByKeyFunctionName(keyType, valueType) != nullptr;
+    return supportsMetalSort(keyType) &&
+           (valueType == c32 || supportsMetalSort(valueType));
 }
 
 bool supportsMetalSortIndex(const af_dtype type) noexcept {
-    return sortIndexFunctionName(type) != nullptr;
+    return supportsMetalSort(type);
 }
 
 namespace {
@@ -434,46 +523,11 @@ void launchMetalSortByKey(BufferParam keys, const size_t keyBytes,
                           const af::dim4& valueStrides, const int dimension,
                           const bool ascending, const af_dtype keyType,
                           const af_dtype valueType) {
-    SortByKeyParams params{};
-    for (int i = 0; i < 4; ++i) {
-        params.dims[i]         = static_cast<uint64_t>(keyDims[i]);
-        params.keyStrides[i]   = static_cast<uint64_t>(keyStrides[i]);
-        params.valueStrides[i] = static_cast<uint64_t>(valueStrides[i]);
-    }
-    params.ascending = ascending;
-    params.dimension = static_cast<uint32_t>(dimension);
-
-    UNUSED(keyBytes);
-    UNUSED(valueBytes);
-    if (!keys.buffer || !values.buffer)
-        AF_ERROR("Could not allocate Metal sort-by-key buffers", AF_ERR_NO_MEM);
-    auto commandBuffer =
-        NS::RetainPtr(metalCommandQueue()->commandBuffer());
-    auto encoder = commandBuffer
-                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
-                       : nullptr;
-    if (!commandBuffer || !encoder)
-        AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
-    auto* pipeline = metalPipeline(
-        sortByKeyFunctionName(keyType, valueType));
-    encoder->setComputePipelineState(pipeline);
-    encoder->setBuffer(keys.buffer, keys.offset, 0);
-    encoder->setBuffer(values.buffer, values.offset, 1);
-    encoder->setBuffer(keys.buffer, keys.offset, 2);
-    encoder->setBuffer(values.buffer, values.offset, 3);
-    encoder->setBytes(&params, sizeof(params), 4);
-    const size_t vectors = static_cast<size_t>(keyDims.elements() /
-                                               keyDims[dimension]);
-    const auto width =
-        std::min<NS::UInteger>(256, pipeline->maxTotalThreadsPerThreadgroup());
-    encoder->dispatchThreads(MTL::Size(vectors, 1, 1), MTL::Size(width, 1, 1));
-    encoder->endEncoding();
-    submitCommandBuffer(commandBuffer.get());
-    if (commandBuffer->status() == MTL::CommandBufferStatusError) {
-        const std::string message = metalErrorDescription(
-            commandBuffer->error(), "Metal sort-by-key dispatch failed");
-        AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
-    }
+    UNUSED(valueType);
+    if (!keyDims.elements()) return;
+    launchParallelSort(keys, keyDims, keyStrides, values, valueStrides,
+                       valueBytes / static_cast<size_t>(keyDims.elements()),
+                       keyBytes, dimension, ascending, keyType);
 }
 
 void launchMetalSortIndex(BufferParam keys, const size_t keyBytes,
@@ -481,41 +535,9 @@ void launchMetalSortIndex(BufferParam keys, const size_t keyBytes,
                           const af::dim4& keyStrides, BufferParam values,
                           const af::dim4& valueStrides, const int dimension,
                           const bool ascending, const af_dtype keyType) {
-    SortByKeyParams params{};
-    for (int i = 0; i < 4; ++i) {
-        params.dims[i]         = static_cast<uint64_t>(keyDims[i]);
-        params.keyStrides[i]   = static_cast<uint64_t>(keyStrides[i]);
-        params.valueStrides[i] = static_cast<uint64_t>(valueStrides[i]);
-    }
-    params.ascending = ascending;
-    params.dimension = static_cast<uint32_t>(dimension);
-
-    UNUSED(keyBytes);
-    if (!keys.buffer || !values.buffer) {
-        AF_ERROR("Could not allocate Metal sort-index buffers", AF_ERR_NO_MEM);
-    }
-    auto commandBuffer =
-        NS::RetainPtr(metalCommandQueue()->commandBuffer());
-    auto encoder = commandBuffer
-                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
-                       : nullptr;
-    if (!commandBuffer || !encoder) {
-        AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
-    }
-    auto* pipeline = metalPipeline(sortIndexFunctionName(keyType));
-    encoder->setComputePipelineState(pipeline);
-    encoder->setBuffer(keys.buffer, keys.offset, 0);
-    encoder->setBuffer(values.buffer, values.offset, 1);
-    encoder->setBuffer(keys.buffer, keys.offset, 2);
-    encoder->setBuffer(values.buffer, values.offset, 3);
-    encoder->setBytes(&params, sizeof(params), 4);
-    const size_t vectors = static_cast<size_t>(keyDims.elements() /
-                                               keyDims[dimension]);
-    const auto width =
-        std::min<NS::UInteger>(256, pipeline->maxTotalThreadsPerThreadgroup());
-    encoder->dispatchThreads(MTL::Size(vectors, 1, 1), MTL::Size(width, 1, 1));
-    encoder->endEncoding();
-    submitCommandBuffer(commandBuffer.get());
+    launchParallelSort(keys, keyDims, keyStrides, values, valueStrides,
+                       sizeof(uint32_t), keyBytes, dimension,
+                       ascending, keyType);
 }
 
 namespace {

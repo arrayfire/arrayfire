@@ -96,9 +96,7 @@ set(metal_kernel_src
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/histogram.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/harris.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/sobel.metal
-  ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/sort_helper.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/sort.metal
-  ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/sort_by_key.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/sparse.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/sparse_blas.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/sparse_arith.metal
@@ -498,7 +496,6 @@ target_sources(afmetal
     kernel/sobel.hpp
     kernel/sort.hpp
     kernel/sort_by_key.hpp
-    kernel/sort_helper.hpp
     kernel/sparse.hpp
     kernel/sparse_blas.hpp
     kernel/sparse_arith.hpp

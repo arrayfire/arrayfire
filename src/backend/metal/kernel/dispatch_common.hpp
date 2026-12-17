@@ -260,11 +260,6 @@ const char* transformFunctionName(const af_dtype type);
 
 const char* sortFunctionName(const af_dtype type);
 
-const char* sortByKeyFunctionName(const af_dtype keyType,
-                                  const af_dtype valueType);
-
-const char* sortIndexFunctionName(const af_dtype type);
-
 const char* scanFunctionName(const af_dtype inputType,
                              const af_dtype outputType);
 
@@ -644,21 +639,6 @@ struct ExampleFunctionParams {
 };
 
 const char* exampleFunctionName(af_dtype type);
-
-struct SortByKeyParams {
-    uint64_t dims[4];
-    uint64_t keyStrides[4];
-    uint64_t valueStrides[4];
-    uint32_t ascending;
-    uint32_t dimension;
-};
-
-struct SortParams {
-    uint64_t dims[4];
-    uint64_t strides[4];
-    uint32_t ascending;
-    uint32_t dimension;
-};
 
 struct TransformParams {
     uint64_t outputDims[4];

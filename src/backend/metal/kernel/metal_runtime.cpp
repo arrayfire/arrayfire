@@ -64,8 +64,6 @@
 #include <metal_kernel_headers/sift.hpp>
 #include <metal_kernel_headers/sobel.hpp>
 #include <metal_kernel_headers/sort.hpp>
-#include <metal_kernel_headers/sort_by_key.hpp>
-#include <metal_kernel_headers/sort_helper.hpp>
 #include <metal_kernel_headers/sparse.hpp>
 #include <metal_kernel_headers/sparse_blas.hpp>
 #include <metal_kernel_headers/sparse_arith.hpp>
@@ -145,9 +143,7 @@ const std::string computeSourceStorage = [] {
     append(histogram_metal_src);
     append(harris_metal_src);
     append(sobel_metal_src);
-    append(sort_helper_metal_src);
     append(sort_metal_src);
-    append(sort_by_key_metal_src);
     append(sparse_metal_src);
     append(sparse_blas_metal_src);
     append(sparse_arith_metal_src);
