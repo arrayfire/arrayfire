@@ -143,6 +143,101 @@ inline float2 gemmScale(const float2 accum, const float2 oldValue,
            dotMultiply(float2(betaReal, betaImag), oldValue);
 }
 
+#if __METAL_VERSION__ >= 230
+#include <metal_simdgroup_matrix>
+
+// ArrayFire stores matrices in column-major order. Compute C^T = B^T A^T
+// using row-major SIMD-group loads and stores, with one group per output tile.
+template<uint Blocks>
+inline void gemmSimd(const device float* lhs, const device float* rhs,
+                     device float* output, constant GemmParams& p, uint2 group) {
+    const ulong row = ulong(group.x) * Blocks * 8;
+    const ulong col = ulong(group.y) * Blocks * 8;
+    // Named fragments keep the accumulators in registers on Apple GPUs.
+    // Indexing an array of fragments was slower even with unrolled loops.
+    const auto zero = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c00 = zero, c01 = zero, c02 = zero, c03 = zero;
+    simdgroup_float8x8 c10 = zero, c11 = zero, c12 = zero, c13 = zero;
+    simdgroup_float8x8 c20 = zero, c21 = zero, c22 = zero, c23 = zero;
+    simdgroup_float8x8 c30 = zero, c31 = zero, c32 = zero, c33 = zero;
+
+    for (ulong k = 0; k < p.k; k += 8) {
+        simdgroup_float8x8 a0, a1, a2, a3, b0, b1, b2, b3;
+        const device float* a = lhs + k * p.m + row;
+        const device float* b = rhs + col * p.k + k;
+        simdgroup_load(a0, a, p.m);
+        simdgroup_load(b0, b, p.k);
+        if (Blocks >= 2) {
+            simdgroup_load(a1, a + 8, p.m);
+            simdgroup_load(b1, b + 8ul * p.k, p.k);
+        }
+        if (Blocks == 4) {
+            simdgroup_load(a2, a + 16, p.m);
+            simdgroup_load(a3, a + 24, p.m);
+            simdgroup_load(b2, b + 16ul * p.k, p.k);
+            simdgroup_load(b3, b + 24ul * p.k, p.k);
+        }
+
+        simdgroup_multiply_accumulate(c00, b0, a0, c00);
+        if (Blocks >= 2) {
+            simdgroup_multiply_accumulate(c01, b0, a1, c01);
+            simdgroup_multiply_accumulate(c10, b1, a0, c10);
+            simdgroup_multiply_accumulate(c11, b1, a1, c11);
+        }
+        if (Blocks >= 4) {
+            simdgroup_multiply_accumulate(c02, b0, a2, c02);
+            simdgroup_multiply_accumulate(c03, b0, a3, c03);
+            simdgroup_multiply_accumulate(c12, b1, a2, c12);
+            simdgroup_multiply_accumulate(c13, b1, a3, c13);
+            simdgroup_multiply_accumulate(c20, b2, a0, c20);
+            simdgroup_multiply_accumulate(c21, b2, a1, c21);
+            simdgroup_multiply_accumulate(c22, b2, a2, c22);
+            simdgroup_multiply_accumulate(c23, b2, a3, c23);
+            simdgroup_multiply_accumulate(c30, b3, a0, c30);
+            simdgroup_multiply_accumulate(c31, b3, a1, c31);
+            simdgroup_multiply_accumulate(c32, b3, a2, c32);
+            simdgroup_multiply_accumulate(c33, b3, a3, c33);
+        }
+    }
+
+    device float* c = output + col * p.m + row;
+    simdgroup_store(c00, c, p.m);
+    if (Blocks >= 2) {
+        simdgroup_store(c01, c + 8, p.m);
+        simdgroup_store(c10, c + 8ul * p.m, p.m);
+        simdgroup_store(c11, c + 8ul * p.m + 8, p.m);
+    }
+    if (Blocks >= 4) {
+        simdgroup_store(c02, c + 16, p.m);
+        simdgroup_store(c03, c + 24, p.m);
+        simdgroup_store(c12, c + 8ul * p.m + 16, p.m);
+        simdgroup_store(c13, c + 8ul * p.m + 24, p.m);
+        simdgroup_store(c20, c + 16ul * p.m, p.m);
+        simdgroup_store(c21, c + 16ul * p.m + 8, p.m);
+        simdgroup_store(c22, c + 16ul * p.m + 16, p.m);
+        simdgroup_store(c23, c + 16ul * p.m + 24, p.m);
+        simdgroup_store(c30, c + 24ul * p.m, p.m);
+        simdgroup_store(c31, c + 24ul * p.m + 8, p.m);
+        simdgroup_store(c32, c + 24ul * p.m + 16, p.m);
+        simdgroup_store(c33, c + 24ul * p.m + 24, p.m);
+    }
+}
+
+#define DEFINE_SIMD_GEMM(TILE)                                              \
+kernel void gemm_float_simd_##TILE(const device float* lhs [[buffer(0)]],    \
+                                   const device float* rhs [[buffer(1)]],    \
+                                   device float* output [[buffer(2)]],       \
+                                   constant GemmParams& p [[buffer(3)]],     \
+                                   uint2 group [[threadgroup_position_in_grid]]) { \
+    gemmSimd<TILE / 8>(lhs, rhs, output, p, group);                         \
+}
+
+DEFINE_SIMD_GEMM(8)
+DEFINE_SIMD_GEMM(16)
+DEFINE_SIMD_GEMM(32)
+#undef DEFINE_SIMD_GEMM
+#endif
+
 constant uint GEMM_TILE_M = 16;
 constant uint GEMM_TILE_N = 16;
 constant uint GEMM_TILE_K = 16;

@@ -188,27 +188,50 @@ void launchMetalGemm(
                  AF_ERR_RUNTIME);
     }
 
-    constexpr NS::UInteger tileM = 16;
-    constexpr NS::UInteger tileN = 16;
-    constexpr size_t tileElements = tileM * tileN;
-    const size_t elementBytes = type == c32 ? 2 * sizeof(float) : sizeof(float);
-    auto* pipeline = metalPipeline(gemmFunctionName(type));
+    const bool useSimd =
+        type == f32 && !p.transposeLhs && !p.transposeRhs &&
+        alphaReal == 1.0f && betaReal == 0.0f &&
+        outputDims[2] == 1 && outputDims[3] == 1 &&
+        lhsStrides[0] == 1 && lhsStrides[1] == p.m &&
+        rhsStrides[0] == 1 && rhsStrides[1] == p.k &&
+        outputStrides[0] == 1 && outputStrides[1] == p.m &&
+        p.m % 8 == 0 && p.n % 8 == 0 && p.k % 8 == 0 &&
+        metalDevice()->supportsFamily(MTL::GPUFamilyApple7);
+    const char* name = gemmFunctionName(type);
+    uint32_t simdTile = 8;
+    if (useSimd) {
+        // Keep enough independent groups for smaller output matrices.
+        const uint64_t area = uint64_t(p.m) * p.n;
+        if (area >= 256 * 256 && p.m % 32 == 0 && p.n % 32 == 0) {
+            simdTile = 32;
+            name = "gemm_float_simd_32";
+        } else if (area >= 128 * 128 && p.m % 16 == 0 && p.n % 16 == 0) {
+            simdTile = 16;
+            name = "gemm_float_simd_16";
+        } else {
+            name = "gemm_float_simd_8";
+        }
+    }
+    auto* pipeline = metalPipeline(name);
     encoder->setComputePipelineState(pipeline);
     encoder->setBuffer(lhs.buffer, lhs.offset, 0);
     encoder->setBuffer(rhs.buffer, rhs.offset, 1);
     encoder->setBuffer(output.buffer, output.offset, 2);
     encoder->setBytes(&p, sizeof(p), 3);
-    encoder->setThreadgroupMemoryLength(tileElements * elementBytes, 0);
-    encoder->setThreadgroupMemoryLength(tileElements * elementBytes, 1);
-    const NS::UInteger groupsX =
-        static_cast<NS::UInteger>(p.m / tileM + (p.m % tileM != 0));
-    const NS::UInteger groupsY =
-        static_cast<NS::UInteger>(p.n / tileN + (p.n % tileN != 0));
-    const NS::UInteger groupsZ =
-        static_cast<NS::UInteger>(outputDims[2]) *
-        static_cast<NS::UInteger>(outputDims[3]);
-    encoder->dispatchThreadgroups(MTL::Size(groupsX, groupsY, groupsZ),
-                                  MTL::Size(tileM, tileN, 1));
+    if (useSimd) {
+        encoder->dispatchThreadgroups(
+            MTL::Size(p.m / simdTile, p.n / simdTile, 1),
+            MTL::Size(pipeline->threadExecutionWidth(), 1, 1));
+    } else {
+        constexpr NS::UInteger tile = 16;
+        const size_t bytes = tile * tile * (type == c32 ? 2 : 1) * sizeof(float);
+        encoder->setThreadgroupMemoryLength(bytes, 0);
+        encoder->setThreadgroupMemoryLength(bytes, 1);
+        const MTL::Size groups(p.m / tile + (p.m % tile != 0),
+                               p.n / tile + (p.n % tile != 0),
+                               outputDims[2] * outputDims[3]);
+        encoder->dispatchThreadgroups(groups, MTL::Size(tile, tile, 1));
+    }
     encoder->endEncoding();
     submitCommandBuffer(commandBuffer.get());
     if (commandBuffer->status() == MTL::CommandBufferStatusError) {
