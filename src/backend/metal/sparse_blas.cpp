@@ -8,6 +8,7 @@
  ********************************************************/
 
 #include <sparse_blas.hpp>
+#include <sort_index.hpp>
 
 #include <common/err_common.hpp>
 #include <kernel/sparse_blas.hpp>
@@ -47,9 +48,24 @@ Array<T> matmul(const common::SparseArray<T> &lhs, const Array<T> &rhs,
                  AF_ERR_NOT_SUPPORTED);
     }
 
+    if (!lhs.getNNZ()) return out;
+
+    // Stable grouping by source column preserves CSR accumulation order
+    // without scanning every nonzero for every transposed output element.
+    Array<int> columns = lhs.getColIdx();
+    CParam<unsigned> permutation;
+    auto order = createEmptyArray<unsigned>(af::dim4(0));
+    // For small products the extra copy, index generation and sort cost
+    // more than a direct scan. Bound both the scan and the output size.
+    const bool small = lhs.getNNZ() <= 2048 && lhsDims[0] <= 512 &&
+                       out.elements() <= 4096;
+    if (optLhs != AF_MAT_NONE && !small) {
+        sort_index(columns, order, lhs.getColIdx(), 0, true);
+        permutation = order;
+    }
     getQueue().enqueueNative(kernel::sparseMatmulMetal<T>, out,
-                             lhs.getValues(), lhs.getRowIdx(),
-                             lhs.getColIdx(), rhs, lhsDims, optLhs);
+                             lhs.getValues(), lhs.getRowIdx(), columns,
+                             rhs, lhsDims, optLhs, permutation);
     return out;
 }
 

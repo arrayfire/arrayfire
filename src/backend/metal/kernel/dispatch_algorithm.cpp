@@ -562,7 +562,7 @@ bool supportsMetalSparseMatmul(const af_dtype type) noexcept {
 void launchMetalSparseMatmul(
     BufferParam output, const af::dim4& outputDims,
     const af::dim4& outputStrides, BufferParam values, BufferParam rowIndex,
-    BufferParam columnIndex, BufferParam rhs, const af::dim4& rhsStrides,
+    BufferParam columnIndex, BufferParam permutation, BufferParam rhs, const af::dim4& rhsStrides,
     const af::dim4& sparseDims, const af_mat_prop operation,
     const af_dtype type) {
     if (!output.buffer || !values.buffer || !rowIndex.buffer ||
@@ -580,6 +580,7 @@ void launchMetalSparseMatmul(
         params.outputStrides[i] = static_cast<uint64_t>(outputStrides[i]);
         params.rhsStrides[i]    = static_cast<uint64_t>(rhsStrides[i]);
     }
+    params.grouped = permutation.buffer != nullptr;
     params.operation = operation == AF_MAT_NONE
                            ? 0
                            : operation == AF_MAT_TRANS ? 1 : 2;
@@ -600,6 +601,9 @@ void launchMetalSparseMatmul(
     encoder->setBuffer(columnIndex.buffer, columnIndex.offset, 3);
     encoder->setBuffer(rhs.buffer, rhs.offset, 4);
     encoder->setBytes(&params, sizeof(params), 5);
+    // The ordinary CSR path does not read the permutation.
+    if (!permutation.buffer) permutation = columnIndex;
+    encoder->setBuffer(permutation.buffer, permutation.offset, 6);
 
     constexpr NS::UInteger width = 8;
     encoder->dispatchThreads(

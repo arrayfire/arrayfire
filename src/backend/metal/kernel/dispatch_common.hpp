@@ -211,6 +211,7 @@ struct SparseMatmulParams {
     uint64_t outputStrides[4];
     uint64_t rhsStrides[4];
     uint32_t operation;
+    uint32_t grouped;
 };
 
 struct TopKParams {
