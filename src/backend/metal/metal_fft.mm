@@ -26,6 +26,17 @@ namespace arrayfire {
 namespace metal {
 namespace {
 
+// Contiguous batch axes describe the same independent transforms however
+// they are factored (for example, a gfor slice versus a regular matrix).
+// Use one shape so they share a plan and the same numerical execution path.
+af::dim4 fftBatchShape(af::dim4 dims, int rank) {
+    for (int d = rank + 1; d < 4; ++d) {
+        dims[rank] *= dims[d];
+        dims[d] = 1;
+    }
+    return dims;
+}
+
 MPSShape* graphShape(const af::dim4& dims) {
     return @[ @(dims[3]), @(dims[2]), @(dims[1]), @(dims[0]) ];
 }
@@ -162,10 +173,11 @@ void setMetalFFTPlanCacheSize(size_t numPlans) {
 }
 
 void fftComplexFloat(MTL::Buffer* output, MTL::Buffer* input,
-                     const af::dim4& dims, const int rank, const bool inverse) {
+                     const af::dim4& shapeDims, const int rank, const bool inverse) {
     ensureBuffers(output, input);
     checkFFTAvailability();
 
+    const af::dim4 dims = fftBatchShape(shapeDims, rank);
     @autoreleasepool {
         const FFTKind kind =
             inverse ? FFTKind::C2CInverse : FFTKind::C2CForward;
@@ -194,10 +206,11 @@ void fftComplexFloat(MTL::Buffer* output, MTL::Buffer* input,
 }
 
 void fftRealToComplexFloat(MTL::Buffer* output, MTL::Buffer* input,
-                           const af::dim4& inputDims, const int rank) {
+                           const af::dim4& shapeDims, const int rank) {
     ensureBuffers(output, input);
     checkFFTAvailability();
 
+    const af::dim4 inputDims = fftBatchShape(shapeDims, rank);
     @autoreleasepool {
         af::dim4 outputDims = inputDims;
         outputDims[0] = outputDims[0] / 2 + 1;
@@ -227,10 +240,11 @@ void fftRealToComplexFloat(MTL::Buffer* output, MTL::Buffer* input,
 }
 
 void fftComplexToRealFloat(MTL::Buffer* output, MTL::Buffer* input,
-                           const af::dim4& outputDims, const int rank) {
+                           const af::dim4& shapeDims, const int rank) {
     ensureBuffers(output, input);
     checkFFTAvailability();
 
+    const af::dim4 outputDims = fftBatchShape(shapeDims, rank);
     @autoreleasepool {
         af::dim4 inputDims = outputDims;
         inputDims[0] = outputDims[0] / 2 + 1;
