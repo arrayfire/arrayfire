@@ -143,71 +143,31 @@ kernel void sparse_csr_to_coo_##NAME(                                          \
     }                                                                           \
     outputRows[gid] = int(low);                                                \
 }                                                                               \
-kernel void sparse_coo_to_csr_clear_##NAME(                                    \
-    device int* rowIdx [[buffer(0)]],                                          \
-    constant SparseCooToCsrParams& p [[buffer(1)]],                             \
-    uint row [[thread_position_in_grid]]) {                                    \
-    if (row < p.rows) rowIdx[row] = 0;                                         \
-}                                                                               \
-kernel void sparse_coo_to_csr_count_##NAME(                                    \
-    const device int* inputRows [[buffer(0)]],                                 \
-    device atomic_int* rowIdx [[buffer(1)]],                                   \
-    constant SparseCooToCsrParams& p [[buffer(2)]],                             \
-    uint gid [[thread_position_in_grid]]) {                                    \
-    if (gid >= p.nonzeros) return;                                             \
-    const int row = inputRows[gid];                                             \
-    if (row >= 0 && uint(row) < p.rows)                                        \
-        atomic_fetch_add_explicit(&rowIdx[row], 1, memory_order_relaxed);      \
-}                                                                               \
-kernel void sparse_coo_to_csr_prefix_##NAME(                                   \
-    device int* rowIdx [[buffer(0)]],                                          \
-    constant SparseCooToCsrParams& p [[buffer(1)]],                             \
-    uint gid [[thread_position_in_grid]]) {                                    \
-    if (gid != 0) return;                                                       \
-    int offset = 0;                                                             \
-    for (uint row = 0; row < p.rows; ++row) {                                   \
-        const int count = rowIdx[row];                                         \
-        rowIdx[row] = offset;                                                  \
-        offset += count;                                                        \
-    }                                                                           \
-    rowIdx[p.rows] = offset;                                                    \
-}                                                                               \
-kernel void sparse_coo_to_csr_cursor_##NAME(                                   \
-    const device int* rowIdx [[buffer(0)]], device int* cursor [[buffer(1)]],  \
-    constant SparseCooToCsrParams& p [[buffer(2)]],                             \
-    uint row [[thread_position_in_grid]]) {                                    \
-    if (row < p.rows) cursor[row] = rowIdx[row];                                \
-}                                                                               \
-kernel void sparse_coo_to_csr_scatter_##NAME(                                  \
-    const device TYPE* inputValues [[buffer(0)]],                              \
-    const device int* inputRows [[buffer(1)]],                                 \
-    const device int* inputColumns [[buffer(2)]],                              \
-    device TYPE* outputValues [[buffer(3)]],                                   \
-    device int* outputColumns [[buffer(4)]],                                   \
-    device atomic_int* cursor [[buffer(5)]],                                   \
-    constant SparseCooToCsrParams& p [[buffer(6)]],                             \
-    uint gid [[thread_position_in_grid]]) {                                    \
-    if (gid >= p.nonzeros) return;                                             \
-    const int row = inputRows[gid];                                             \
-    if (row < 0 || uint(row) >= p.rows) return;                                \
-    const int output = atomic_fetch_add_explicit(                              \
-        &cursor[row], 1, memory_order_relaxed);                                \
-    outputValues[output] = inputValues[gid];                                    \
-    outputColumns[output] = inputColumns[gid];                                  \
-}                                                                               \
+kernel void sparse_coo_to_csr_offsets_##NAME(                                 \
+    const device int* sortedRows [[buffer(0)]], device int* offsets [[buffer(1)]], \
+    constant SparseCooToCsrParams& p [[buffer(2)]],                            \
+    uint row [[thread_position_in_grid]]) {                                   \
+    if (row > p.rows) return;                                                 \
+    uint lo = 0, hi = p.nonzeros;                                             \
+    while (lo < hi) {                                                         \
+        uint mid = lo + (hi - lo) / 2;                                        \
+        if (uint(sortedRows[mid]) < row) lo = mid + 1;                        \
+        else hi = mid;                                                        \
+    }                                                                         \
+    offsets[row] = int(lo);                                                   \
+}                                                                              \
 kernel void sparse_coo_to_csr_scatter_sorted_##NAME(                            \
     const device TYPE* inputValues [[buffer(0)]],                              \
     const device int* inputColumns [[buffer(1)]],                              \
     device TYPE* outputValues [[buffer(2)]],                                   \
     device int* outputColumns [[buffer(3)]],                                   \
-    const device int* outputRows [[buffer(4)]],                                \
+    const device uint* permutation [[buffer(4)]],                              \
     constant SparseCooToCsrParams& p [[buffer(5)]],                             \
-    uint row [[thread_position_in_grid]]) {                                    \
-    if (row >= p.rows) return;                                                  \
-    for (int index = outputRows[row]; index < outputRows[row + 1]; ++index) {  \
-        outputValues[index] = inputValues[index];                              \
-        outputColumns[index] = inputColumns[index];                            \
-    }                                                                           \
+    uint index [[thread_position_in_grid]]) {                                  \
+    if (index >= p.nonzeros) return;                                           \
+    uint source = permutation[index];                                          \
+    outputValues[index] = inputValues[source];                                 \
+    outputColumns[index] = inputColumns[source];                               \
 }
 
 DEFINE_SPARSE_CONVERSION(float, float, SPARSE_IS_ZERO_float)

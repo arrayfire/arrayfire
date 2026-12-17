@@ -2460,12 +2460,12 @@ void launchMetalCooToCsr(BufferParam outputValues, const size_t outputValuesByte
                          BufferParam inputValues, const size_t inputValuesBytes,
                          BufferParam inputRows, const size_t inputRowsBytes,
                          BufferParam inputColumns, const size_t inputColumnsBytes,
-                         BufferParam cursor, const size_t cursorBytes,
+                         BufferParam permutation, const size_t permutationBytes,
                          const size_t rows, const size_t nonzeros,
                          const af_dtype type) {
     const char* suffix = sparseTypeSuffix(type);
     if (!suffix) AF_ERROR("Metal COO-to-CSR type is not supported", AF_ERR_NOT_SUPPORTED);
-    if (!outputRowIdx.buffer || (rows > 0 && !cursor.buffer))
+    if (!outputRowIdx.buffer || (nonzeros > 0 && !permutation.buffer))
         AF_ERROR("Could not allocate Metal sparse buffers", AF_ERR_NO_MEM);
     if (nonzeros > 0 && (!inputValues.buffer || !inputRows.buffer ||
                          !inputColumns.buffer || !outputValues.buffer ||
@@ -2479,35 +2479,17 @@ void launchMetalCooToCsr(BufferParam outputValues, const size_t outputValuesByte
                        : nullptr;
     if (!commandBuffer || !encoder)
         AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
-    auto width = NS::UInteger(1);
-    std::string clearName = std::string("sparse_coo_to_csr_clear_") + suffix;
-    auto* pipeline = metalPipeline(clearName.c_str());
+    // Find each CSR row boundary independently in the sorted COO rows.
+    std::string name = std::string("sparse_coo_to_csr_offsets_") + suffix;
+    auto* pipeline = metalPipeline(name.c_str());
     encoder->setComputePipelineState(pipeline);
-    encoder->setBuffer(outputRowIdx.buffer, outputRowIdx.offset, 0);
-    encoder->setBytes(&p, sizeof(p), 1);
-    width = std::min<NS::UInteger>(
+    if (!nonzeros) inputRows = outputRowIdx;  // Empty input is never read.
+    encoder->setBuffer(inputRows.buffer, inputRows.offset, 0);
+    encoder->setBuffer(outputRowIdx.buffer, outputRowIdx.offset, 1);
+    encoder->setBytes(&p, sizeof(p), 2);
+    auto width = std::min<NS::UInteger>(
         256, pipeline->maxTotalThreadsPerThreadgroup());
-    encoder->dispatchThreads(MTL::Size(rows, 1, 1), MTL::Size(width, 1, 1));
-
-    if (nonzeros > 0) {
-        std::string countName = std::string("sparse_coo_to_csr_count_") + suffix;
-        pipeline = metalPipeline(countName.c_str());
-        encoder->setComputePipelineState(pipeline);
-        encoder->setBuffer(inputRows.buffer, inputRows.offset, 0);
-        encoder->setBuffer(outputRowIdx.buffer, outputRowIdx.offset, 1);
-        encoder->setBytes(&p, sizeof(p), 2);
-        width = std::min<NS::UInteger>(
-            256, pipeline->maxTotalThreadsPerThreadgroup());
-        encoder->dispatchThreads(MTL::Size(nonzeros, 1, 1),
-                                 MTL::Size(width, 1, 1));
-    }
-
-    std::string prefixName = std::string("sparse_coo_to_csr_prefix_") + suffix;
-    pipeline = metalPipeline(prefixName.c_str());
-    encoder->setComputePipelineState(pipeline);
-    encoder->setBuffer(outputRowIdx.buffer, outputRowIdx.offset, 0);
-    encoder->setBytes(&p, sizeof(p), 1);
-    encoder->dispatchThreads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
+    encoder->dispatchThreads(MTL::Size(rows + 1, 1, 1), MTL::Size(width, 1, 1));
 
     if (rows > 0 && nonzeros > 0) {
         std::string scatterName =
@@ -2518,11 +2500,11 @@ void launchMetalCooToCsr(BufferParam outputValues, const size_t outputValuesByte
         encoder->setBuffer(inputColumns.buffer, inputColumns.offset, 1);
         encoder->setBuffer(outputValues.buffer, outputValues.offset, 2);
         encoder->setBuffer(outputColumns.buffer, outputColumns.offset, 3);
-        encoder->setBuffer(outputRowIdx.buffer, outputRowIdx.offset, 4);
+        encoder->setBuffer(permutation.buffer, permutation.offset, 4);
         encoder->setBytes(&p, sizeof(p), 5);
         width = std::min<NS::UInteger>(
             256, pipeline->maxTotalThreadsPerThreadgroup());
-        encoder->dispatchThreads(MTL::Size(rows, 1, 1),
+        encoder->dispatchThreads(MTL::Size(nonzeros, 1, 1),
                                  MTL::Size(width, 1, 1));
     }
     encoder->endEncoding();
@@ -2532,7 +2514,7 @@ void launchMetalCooToCsr(BufferParam outputValues, const size_t outputValuesByte
     UNUSED(inputValuesBytes);
     UNUSED(inputRowsBytes);
     UNUSED(inputColumnsBytes);
-    UNUSED(cursorBytes);
+    UNUSED(permutationBytes);
     finishSparseCommandBuffer(commandBuffer.get(),
                               "Metal COO-to-CSR conversion failed");
 }
