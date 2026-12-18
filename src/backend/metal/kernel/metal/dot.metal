@@ -20,82 +20,63 @@ inline float2 dotMultiply(float2 a,float2 b) {
     return float2(a.x*b.x-a.y*b.y,a.x*b.y+a.y*b.x);
 }
 
-kernel void dot_float_partial(const device float* lhs [[buffer(0)]],
-                              const device float* rhs [[buffer(1)]],
-                              device float* partials [[buffer(2)]],
-                              constant DotParams& p [[buffer(3)]],
-                              uint group [[threadgroup_position_in_grid]],
-                              uint lane [[thread_index_in_threadgroup]]) {
-    threadgroup float values[256];
-    const ulong i = ulong(group) * 256 + lane;
-    values[lane] = i < p.length
-                       ? lhs[i * p.lhsStride] * rhs[i * p.rhsStride]
-                       : 0.0f;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = 128; stride > 0; stride >>= 1) {
-        if (lane < stride) values[lane] += values[lane + stride];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (lane == 0) partials[group] = values[0];
+inline float dotProduct(float a, float b, constant DotParams&) {
+    return a * b;
 }
 
-kernel void dot_float_final(const device float* partials [[buffer(0)]],
-                            device float* output [[buffer(1)]],
-                            constant DotParams& p [[buffer(2)]],
-                            uint lane [[thread_index_in_threadgroup]]) {
-    threadgroup float values[256];
-    const ulong chunks = (p.length + 255) / 256;
-    float value = 0.0f;
-    for (ulong i = lane; i < chunks; i += 256) value += partials[i];
-    values[lane] = value;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = 128; stride > 0; stride >>= 1) {
-        if (lane < stride) values[lane] += values[lane + stride];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (lane == 0) output[0] = values[0];
+inline float2 dotProduct(float2 a, float2 b, constant DotParams& p) {
+    if (p.conjugateLhs) a = dotConjugate(a);
+    if (p.conjugateRhs) b = dotConjugate(b);
+    return dotMultiply(a, b);
 }
 
-kernel void dot_cfloat_partial(const device float2* lhs [[buffer(0)]],
-                               const device float2* rhs [[buffer(1)]],
-                               device float2* partials [[buffer(2)]],
-                               constant DotParams& p [[buffer(3)]],
-                               uint group [[threadgroup_position_in_grid]],
-                               uint lane [[thread_index_in_threadgroup]]) {
-    threadgroup float2 values[256];
-    const ulong i = ulong(group) * 256 + lane;
-    float2 value = float2(0.0f);
-    if (i < p.length) {
-        float2 a = lhs[i * p.lhsStride], b = rhs[i * p.rhsStride];
-        if (p.conjugateLhs) a = dotConjugate(a);
-        if (p.conjugateRhs) b = dotConjugate(b);
-        value = dotMultiply(a, b);
-    }
-    values[lane] = value;
+// Each SIMD group produces one subtotal. Only the first group needs to
+// read those subtotals after the threadgroup barrier.
+template<typename T>
+inline void dotSum(T value, device T* result, threadgroup T* subtotals,
+                   uint lane, uint width) {
+    const T subtotal = simd_sum(value);
+    if (lane % width == 0) subtotals[lane / width] = subtotal;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = 128; stride > 0; stride >>= 1) {
-        if (lane < stride) values[lane] += values[lane + stride];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < width) {
+        T sum = T(0);
+        for (uint i = lane; i < 256 / width; i += width) sum += subtotals[i];
+        sum = simd_sum(sum);
+        if (!lane) *result = sum;
     }
-    if (lane == 0) partials[group] = values[0];
 }
 
-kernel void dot_cfloat_final(const device float2* partials [[buffer(0)]],
-                             device float2* output [[buffer(1)]],
-                             constant DotParams& p [[buffer(2)]],
-                             uint lane [[thread_index_in_threadgroup]]) {
-    threadgroup float2 values[256];
-    const ulong chunks = (p.length + 255) / 256;
-    float2 value = float2(0.0f);
-    for (ulong i = lane; i < chunks; i += 256) value += partials[i];
-    values[lane] = value;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = 128; stride > 0; stride >>= 1) {
-        if (lane < stride) values[lane] += values[lane + stride];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (lane == 0) output[0] = values[0];
+// Read four contiguous stripes per group to reduce scratch traffic.
+#define DEFINE_DOT(NAME, TYPE)                                               \
+kernel void NAME##_partial(const device TYPE* lhs [[buffer(0)]],             \
+                           const device TYPE* rhs [[buffer(1)]],             \
+                           device TYPE* partials [[buffer(2)]],              \
+                           constant DotParams& p [[buffer(3)]],              \
+                           uint group [[threadgroup_position_in_grid]],      \
+                           uint lane [[thread_index_in_threadgroup]],        \
+                           uint width [[threads_per_simdgroup]]) {           \
+    threadgroup TYPE subtotals[32];                                          \
+    TYPE value = TYPE(0);                                                    \
+    const ulong start = ulong(group) * 1024;                                 \
+    for (ulong i = start + lane; i < min(start + 1024, p.length); i += 256)  \
+        value += dotProduct(lhs[i * p.lhsStride], rhs[i * p.rhsStride], p);  \
+    dotSum(value, partials + group, subtotals, lane, width);                 \
+}                                                                            \
+kernel void NAME##_final(const device TYPE* partials [[buffer(0)]],          \
+                         device TYPE* output [[buffer(1)]],                  \
+                         constant DotParams& p [[buffer(2)]],                \
+                         uint lane [[thread_index_in_threadgroup]],          \
+                         uint width [[threads_per_simdgroup]]) {             \
+    threadgroup TYPE subtotals[32];                                          \
+    const ulong chunks = (p.length + 1023) / 1024;                           \
+    TYPE value = TYPE(0);                                                    \
+    for (ulong i = lane; i < chunks; i += 256) value += partials[i];         \
+    dotSum(value, output, subtotals, lane, width);                           \
 }
+
+DEFINE_DOT(dot_float, float)
+DEFINE_DOT(dot_cfloat, float2)
+#undef DEFINE_DOT
 
 struct GemmParams {
     ulong outputDims[4];
