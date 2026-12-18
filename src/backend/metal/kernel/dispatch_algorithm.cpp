@@ -13,6 +13,7 @@
 #include <err_metal.hpp>
 #include <kernel/dispatch_common.hpp>
 #include <kernel/metal_runtime.hpp>
+#include <kernel/reduce.hpp>
 #include <kernel/scan.hpp>
 #include <Param.hpp>
 #include <platform.hpp>
@@ -1378,11 +1379,31 @@ void launchMetalReduce(
         reduceAll ? inputDims.elements() : inputDims[dimension]);
     constexpr size_t chunkSize = 256;
     if (outputCount == 0) return;
-    UNUSED(inputBytes);
 
     const char* baseName = reduceFunctionName(inputType, outputType);
     if (!baseName)
         AF_ERROR("Reduction type is not supported by Metal", AF_ERR_NOT_SUPPORTED);
+    if (!reduceAll && reductionLength <= chunkSize &&
+        outputCount <= std::numeric_limits<uint32_t>::max()) {
+        const bool simdOp = operation == reduceOperation<af_add_t>() ||
+                            operation == reduceOperation<af_min_t>() ||
+                            operation == reduceOperation<af_max_t>();
+        if (simdOp && inputType == f32 && outputType == f32 && dimension == 0 &&
+            inputStrides[0] == 1 && inputDims[2] == 1 && inputDims[3] == 1 &&
+            reductionLength >= 128 &&
+            outputCount <= std::numeric_limits<uint32_t>::max() / 32 &&
+            metalDevice()->supportsFamily(MTL::GPUFamilyApple7)) {
+            launchSingleInputKernel(output, outputBytes, af::dim4(outputCount * 32),
+                                    input, inputBytes, &p, sizeof(p),
+                                    "reduce_float_simd", "SIMD reduction");
+            return;
+        }
+        const std::string name = std::string(baseName) + "_short";
+        launchSingleInputKernel(output, outputBytes, outputDims, input,
+                                inputBytes, &p, sizeof(p), name.c_str(),
+                                "short reduction");
+        return;
+    }
     const std::string partialName = std::string(baseName) + "_partial";
     const std::string finalName = std::string(baseName) + "_final";
     auto* partialPipeline = metalPipeline(partialName.c_str());

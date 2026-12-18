@@ -11,6 +11,7 @@
 
 #include <Param.hpp>
 #include <af/traits.hpp>
+#include <optypes.hpp>
 
 #include <cstddef>
 #include <cstdint>

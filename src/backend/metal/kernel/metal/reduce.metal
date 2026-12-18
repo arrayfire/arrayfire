@@ -275,8 +275,60 @@ kernel void NAME##_final(                                                   \
     }                                                                        \
 }
 
-#define DEFINE_REDUCE(NAME, INPUT_TYPE, OUTPUT_TYPE, COMPUTE_TYPE, ONE,       \
+// A SIMD group cooperates on contiguous FP32 slices.
+kernel void reduce_float_simd(const device float* input [[buffer(0)]],
+                             device float* output [[buffer(1)]],
+                             constant ReduceParams& p [[buffer(2)]],
+                             uint tid [[thread_position_in_grid]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    const uint slice = tid / 32;
+    const long base = long(slice) * p.inputStrides[1];
+    float result = p.operation == REDUCE_MIN ? INFINITY :
+                   p.operation == REDUCE_MAX ? -INFINITY : 0.0f;
+    for (ulong i = lane; i < p.inputDims[0]; i += 32) {
+        REDUCE_VALUE(float, float, base + long(i), INFINITY, -INFINITY)
+        result = reduceCombine(result, value, p.operation);
+    }
+    result = reduceFloatSIMD(result, p.operation);
+    if (!lane) output[long(slice) * p.outputStrides[1]] = result;
+}
+
+// A single lane owns each short slice, with no intermediate buffers.
+#define DEFINE_REDUCE_SHORT(NAME, INPUT_TYPE, OUTPUT_TYPE, COMPUTE_TYPE, ONE,\
+                            MINIMUM, MAXIMUM)                                \
+kernel void NAME##_short(const device INPUT_TYPE* input [[buffer(0)]],       \
+                         device OUTPUT_TYPE* output [[buffer(1)]],           \
+                         constant ReduceParams& p [[buffer(2)]],             \
+                         uint gid [[thread_position_in_grid]]) {             \
+    long base = 0, dest = 0;                                                 \
+    if (p.dimension < 2 && p.inputDims[2] == 1 && p.inputDims[3] == 1) {     \
+        base = long(gid) * p.inputStrides[1 - p.dimension];                  \
+        dest = long(gid) * p.outputStrides[1 - p.dimension];                 \
+    } else {                                                                 \
+        ulong q = gid;                                                       \
+        for (uint d = 0; d < 4; ++d) {                                       \
+            const long coord = long(q % p.outputDims[d]);                    \
+            q /= p.outputDims[d];                                            \
+            base += coord * p.inputStrides[d];                               \
+            dest += coord * p.outputStrides[d];                              \
+        }                                                                    \
+    }                                                                        \
+    COMPUTE_TYPE result = COMPUTE_TYPE(0);                                   \
+    if (p.operation == REDUCE_MUL || p.operation == REDUCE_AND) result = (ONE);\
+    if (p.operation == REDUCE_MIN) result = (MINIMUM);                       \
+    if (p.operation == REDUCE_MAX) result = (MAXIMUM);                       \
+    for (ulong i = 0; i < p.inputDims[p.dimension]; ++i) {                   \
+        const long idx = base + long(i) * p.inputStrides[p.dimension];       \
+        REDUCE_VALUE(INPUT_TYPE, COMPUTE_TYPE, idx, MINIMUM, MAXIMUM)        \
+        result = reduceCombine(result, value, p.operation);                  \
+    }                                                                        \
+    output[dest] = OUTPUT_TYPE(result);                                      \
+}
+
+#define DEFINE_REDUCE(NAME, INPUT_TYPE, OUTPUT_TYPE, COMPUTE_TYPE, ONE,      \
                       MINIMUM, MAXIMUM)                                      \
+    DEFINE_REDUCE_SHORT(NAME, INPUT_TYPE, OUTPUT_TYPE, COMPUTE_TYPE, ONE,    \
+                        MINIMUM, MAXIMUM)                                    \
     DEFINE_REDUCE_ALL(NAME, INPUT_TYPE, OUTPUT_TYPE, COMPUTE_TYPE, ONE,      \
                       MINIMUM, MAXIMUM)
 
