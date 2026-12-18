@@ -275,10 +275,23 @@ void launchMetalNearestNeighbour(
     params.distanceDimension = distanceDimension;
     params.distanceType      = static_cast<uint32_t>(distanceType);
 
+    const char* baseName =
+        nearestNeighbourFunctionName(inputType, outputType, distanceType);
+    const size_t count = static_cast<size_t>(outputDims.elements());
+    // A SIMD group per pair pays off for long, contiguous descriptors.
+    // Large batches already expose parallelism across pairs.
+    constexpr size_t simdWidth = 32;
+    const bool simd =
+        queryDims[distanceDimension] >= (count <= 1024 ? 2048 : 4096) &&
+        queryStrides[distanceDimension] == 1 &&
+        trainStrides[distanceDimension] == 1 &&
+        count <= std::numeric_limits<uint32_t>::max() / simdWidth &&
+        inputType != s64 && (inputType != u64 || distanceType == AF_SHD) &&
+        metalDevice()->supportsFamily(MTL::GPUFamilyApple7);
+    const std::string name = simd ? std::string(baseName) + "_simd" : baseName;
     launchTwoInputKernel(
         output, outputBytes, query, queryBytes, train, trainBytes, &params,
-        sizeof(params), static_cast<size_t>(outputDims.elements()),
-        nearestNeighbourFunctionName(inputType, outputType, distanceType),
+        sizeof(params), simd ? count * simdWidth : count, name.c_str(),
         "nearest neighbour");
 }
 
