@@ -539,12 +539,17 @@ void launchMetalTopK(BufferParam values, BufferParam indices,
     if (!commandBuffer || !encoder) {
         AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
     }
-    auto* pipeline = metalPipeline(topKFunctionName(type));
+    const size_t length = inputDims[0];
+    // A second pass pays off for long stripes or many repeated selections.
+    const bool split = length >= 262144 || (length >= 32768 && k >= 64);
+    const bool sort = length <= 256 && k >= 16;
+    const std::string name = topKFunctionName(type);
+    const char* suffix = split ? "_split" : sort ? "_sort" : "";
+    auto* pipeline = metalPipeline((name + suffix).c_str());
     encoder->setComputePipelineState(pipeline);
     encoder->setBuffer(input.buffer, input.offset, 0);
     encoder->setBuffer(values.buffer, values.offset, 1);
     encoder->setBuffer(indices.buffer, indices.offset, 2);
-    encoder->setBytes(&params, sizeof(params), 3);
 
     const size_t vectors =
         static_cast<size_t>(inputDims[1] * inputDims[2] * inputDims[3]);
@@ -552,6 +557,35 @@ void launchMetalTopK(BufferParam values, BufferParam indices,
     while (width < static_cast<NS::UInteger>(inputDims[0]) && width < 256 &&
            width * 2 <= pipeline->maxTotalThreadsPerThreadgroup()) {
         width *= 2;
+    }
+    // The sort path needs one lane per input element.
+    if (sort && width < length) {
+        pipeline = metalPipeline(name.c_str());
+        encoder->setComputePipelineState(pipeline);
+    }
+    // Split long vectors into sorted runs, one per lane of the final merge.
+    // Only indices are needed since values remain available in the input.
+    params.runs = split
+                      ? std::min<size_t>(width, (length + 4095) / 4096)
+                      : 1;
+    encoder->setBytes(&params, sizeof(params), 3);
+    // Only the merge pass reads buffer 4.
+    encoder->setBuffer(input.buffer, input.offset, 4);
+    NS::SharedPtr<MTL::Buffer> scratch;
+    if (split) {
+        const size_t bytes = vectors * params.runs * k * sizeof(uint32_t);
+        scratch = NS::TransferPtr(metalDevice()->newBuffer(
+            bytes, MTL::ResourceStorageModePrivate));
+        if (!scratch)
+            AF_ERROR("Could not allocate Metal top-k scratch", AF_ERR_NO_MEM);
+        encoder->setBuffer(scratch.get(), 0, 2);
+        encoder->dispatchThreadgroups(MTL::Size(vectors, params.runs, 1),
+                                      MTL::Size(width, 1, 1));
+        encoder->memoryBarrier(MTL::BarrierScopeBuffers);
+        const std::string mergeName = name + "_merge";
+        encoder->setComputePipelineState(metalPipeline(mergeName.c_str()));
+        encoder->setBuffer(indices.buffer, indices.offset, 2);
+        encoder->setBuffer(scratch.get(), 0, 4);
     }
     encoder->dispatchThreadgroups(MTL::Size(vectors, 1, 1),
                                   MTL::Size(width, 1, 1));

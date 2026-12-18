@@ -220,6 +220,7 @@ struct TopKParams {
     uint64_t outputStrides[4];
     uint64_t k;
     uint32_t ascending;
+    uint32_t runs;
 };
 
 const char* hsvRgbFunctionName(const af_dtype type, const bool hsvToRgb);
