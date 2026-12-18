@@ -10,6 +10,7 @@
 #include <Array.hpp>
 #include <copy.hpp>
 #include <err_metal.hpp>
+#include <kernel/compact.hpp>
 #include <platform.hpp>
 #include <queue.hpp>
 #include <set.hpp>
@@ -30,6 +31,10 @@ using std::unique;
 
 template<typename T>
 Array<T> setUnique(const Array<T> &in, const bool is_sorted) {
+    if (kernel::supportsCompact(in) && in.elements() >= (1 << 22)) {
+        return kernel::compact<kernel::CompactMode::Unique>(
+            is_sorted ? in : sort<T>(in, 0, true));
+    }
     Array<T> out = createEmptyArray<T>(af::dim4());
     if (is_sorted) {
         out = copyArray<T>(in);
@@ -68,6 +73,7 @@ Array<T> setUnion(const Array<T> &first, const Array<T> &second,
 
     Array<T> out = createEmptyArray<T>(af::dim4(elements));
 
+    getQueue().sync();
     T *ptr  = out.getHostPtr();
     T *last = set_union(
         uFirst.getHostPtr(), uFirst.getHostPtr() + first_elements,
@@ -97,6 +103,7 @@ Array<T> setIntersect(const Array<T> &first, const Array<T> &second,
 
     Array<T> out = createEmptyArray<T>(af::dim4(elements));
 
+    getQueue().sync();
     T *ptr = out.getHostPtr();
     T *last =
         set_intersection(

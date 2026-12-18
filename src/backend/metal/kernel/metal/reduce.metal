@@ -402,7 +402,7 @@ REDUCE_BOOL(reduce_half_bool, half)
 
 // Mark run starts independently. A prefix scan assigns each run its output index.
 #define DEFINE_REDUCE_BY_KEY_COMPACT(NAME, KEY_TYPE)                          \
-kernel void NAME##_small(const device KEY_TYPE* input [[buffer(0)]],          \
+kernel void NAME(const device KEY_TYPE* input [[buffer(0)]],          \
                          device KEY_TYPE* output [[buffer(1)]],               \
                          device uint* offsets [[buffer(2)]],                  \
                          constant ReduceByKeyCompactParams& p [[buffer(3)]]) {\
@@ -415,40 +415,94 @@ kernel void NAME##_small(const device KEY_TYPE* input [[buffer(0)]],          \
         }                                                                     \
     }                                                                         \
     offsets[p.length] = count;                                                \
-}                                                                             \
-kernel void NAME(const device KEY_TYPE* input [[buffer(0)]],                  \
-                 device uint* output [[buffer(1)]],                           \
-                 constant ReduceByKeyCompactParams& p [[buffer(2)]],          \
-                 uint gid [[thread_position_in_grid]]) {                      \
-    if (ulong(gid) >= p.length) return;                                       \
-    output[gid] = gid == 0 ||                                                 \
-        input[long(gid) * p.inputStride] !=                                   \
-        input[(long(gid) - 1) * p.inputStride] ? 1u : 0u;                     \
-}                                                                             \
-kernel void NAME##_scatter(                                                   \
-    const device KEY_TYPE* input [[buffer(0)]],                               \
-    const device uint* prefix [[buffer(1)]],                                  \
-    device KEY_TYPE* output [[buffer(2)]],                                    \
-    constant ReduceByKeyCompactParams& p [[buffer(3)]],                       \
-    uint gid [[thread_position_in_grid]]) {                                   \
-    if (ulong(gid) >= p.length) return;                                       \
-    if (gid == 0 || prefix[gid] != prefix[gid - 1])                           \
-        output[prefix[gid] - 1] = input[long(gid) * p.inputStride];           \
-}                                                                             \
-kernel void NAME##_offsets(                                                   \
-    const device KEY_TYPE* input [[buffer(0)]],                               \
-    const device uint* prefix [[buffer(1)]],                                  \
-    device uint* output [[buffer(2)]],                                        \
-    constant ReduceByKeyCompactParams& p [[buffer(3)]],                       \
-    uint gid [[thread_position_in_grid]]) {                                   \
-    if (ulong(gid) >= p.length) return;                                       \
-    if (gid == 0 || prefix[gid] != prefix[gid - 1])                           \
-        output[prefix[gid] - 1] = gid;                                        \
-    if (gid + 1 == p.length) output[p.length] = prefix[gid];                  \
 }
 
 DEFINE_REDUCE_BY_KEY_COMPACT(reduce_by_key_compact_int, int)
 DEFINE_REDUCE_BY_KEY_COMPACT(reduce_by_key_compact_uint, uint)
+
+struct CompactParams {
+    ulong length;
+    long stride;
+    uint mode;  // 0: nonzero indices, 1: unique values, 2: keys and offsets
+    uint scatter;
+};
+
+template<typename T>
+inline bool compactChanged(T a, T b) { return a != b; }
+inline bool compactChanged(float2 a, float2 b) { return any(a != b); }
+
+// Consecutive groups of four items per thread preserve input order.
+// Only the per-block counts cross the GPU/CPU synchronization boundary.
+template<typename T>
+inline void compactBlockImpl(const device T* input, device uint* counts,
+    device uchar* output, device uint* offsets, constant CompactParams& p,
+    uint block, uint lane, uint simdLane, uint simdGroup, uint width,
+    threadgroup uint* totals) {
+    const ulong start = ulong(block) * 1024 + lane * 4;
+    uint mask = 0;
+    for (uint j = 0; j < 4 && start + j < p.length; ++j) {
+        const long i = long(start + j);
+        const T x = input[i * p.stride];
+        const bool keep = p.mode == 0 ? reduceNonzero(x) :
+            (i == 0 || compactChanged(x, input[(i - 1) * p.stride]));
+        if (keep) mask |= 1u << j;
+    }
+    const uint count = popcount(mask);
+    const uint subtotal = simd_sum(count);
+    if (!simdLane) totals[simdGroup] = subtotal;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!lane) {
+        uint sum = 0;
+        for (uint i = 0; i < 256 / width; ++i) {
+            uint n = totals[i];
+            totals[i] = sum;
+            sum += n;
+        }
+        if (!p.scatter) counts[block] = sum;
+    }
+    if (!p.scatter) return;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint pos = counts[block] + totals[simdGroup] + simd_prefix_exclusive_sum(count);
+    for (uint j = 0; j < 4; ++j) {
+        if (!(mask & (1u << j))) continue;
+        const uint i = uint(start + j);
+        if (p.mode == 0) {
+            reinterpret_cast<device uint*>(output)[pos] = i;
+        } else {
+            reinterpret_cast<device T*>(output)[pos] = input[long(i) * p.stride];
+            if (p.mode == 2) offsets[pos] = i;
+        }
+        ++pos;
+    }
+}
+
+#define DEFINE_COMPACT(NAME, TYPE)                                           \
+kernel void NAME(const device TYPE* input [[buffer(0)]],                     \
+                 device uint* counts [[buffer(1)]],                          \
+                 device uchar* output [[buffer(2)]],                         \
+                 device uint* offsets [[buffer(3)]],                         \
+                 constant CompactParams& p [[buffer(4)]],                    \
+                 uint block [[threadgroup_position_in_grid]],                \
+                 uint lane [[thread_index_in_threadgroup]],                  \
+                 uint simdLane [[thread_index_in_simdgroup]],                \
+                 uint simdGroup [[simdgroup_index_in_threadgroup]],          \
+                 uint width [[threads_per_simdgroup]]) {                     \
+    threadgroup uint totals[32];                                             \
+    compactBlockImpl(input, counts, output, offsets, p, block, lane,         \
+                     simdLane, simdGroup, width, totals);                    \
+}
+
+DEFINE_COMPACT(compact_float, float)
+DEFINE_COMPACT(compact_cfloat, float2)
+DEFINE_COMPACT(compact_int, int)
+DEFINE_COMPACT(compact_uint, uint)
+DEFINE_COMPACT(compact_long, long)
+DEFINE_COMPACT(compact_ulong, ulong)
+DEFINE_COMPACT(compact_short, short)
+DEFINE_COMPACT(compact_ushort, ushort)
+DEFINE_COMPACT(compact_char, char)
+DEFINE_COMPACT(compact_uchar, uchar)
+#undef DEFINE_COMPACT
 
 // Each group reduces one run in one value slice. Lanes cooperate even when
 // the entire key vector belongs to a single run.

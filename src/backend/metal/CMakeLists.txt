@@ -483,6 +483,7 @@ target_sources(afmetal
     kernel/random_engine_philox.hpp
     kernel/random_engine_threefry.hpp
     kernel/range.hpp
+    kernel/compact.hpp
     kernel/reduce.hpp
     kernel/regions.hpp
     kernel/reorder.hpp

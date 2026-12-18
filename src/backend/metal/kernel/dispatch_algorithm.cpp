@@ -11,6 +11,7 @@
 
 #include <Array.hpp>
 #include <err_metal.hpp>
+#include <kernel/compact.hpp>
 #include <kernel/dispatch_common.hpp>
 #include <kernel/metal_runtime.hpp>
 #include <kernel/reduce.hpp>
@@ -1467,41 +1468,59 @@ void launchMetalReduce(
 }
 
 void launchMetalReduceByKeyCompact(
-    BufferParam outputKeys, BufferParam prefix,
-    BufferParam offsets, BufferParam inputKeys, const af::dim4& keyDims,
-    const af::dim4& keyStrides, const af_dtype keyType) {
-    const size_t length = static_cast<size_t>(keyDims[0]);
-    if (!length) return;
-    if (length > static_cast<size_t>(std::numeric_limits<int>::max()))
-        AF_ERROR("Metal reduce-by-key length exceeds supported size", AF_ERR_SIZE);
+    BufferParam outputKeys, BufferParam offsets, BufferParam inputKeys,
+    const af::dim4& keyDims, const af::dim4& keyStrides, const af_dtype keyType) {
     ReduceByKeyCompactParams p{};
-    p.length = length;
-    p.inputStride = static_cast<int64_t>(keyStrides[0]);
-    const char* name = reduceByKeyCompactFunctionName(keyType);
-    if (!name) AF_ERROR("Unsupported Metal key type", AF_ERR_NOT_SUPPORTED);
-    // A single short pass avoids the scan and scatter launch costs.
-    if (length <= 4096) {
-        const std::string small = std::string(name) + "_small";
-        launchInputTwoOutputKernel(outputKeys, offsets, length * sizeof(uint32_t),
-                                   inputKeys, sizeof(uint32_t), 1, &p, sizeof(p),
-                                   small.c_str(), "reduce-by-key compact");
-        return;
+    p.length = keyDims[0];
+    p.inputStride = keyStrides[0];
+    launchInputTwoOutputKernel(outputKeys, offsets, p.length * sizeof(uint32_t),
+                               inputKeys, sizeof(uint32_t), 1, &p, sizeof(p),
+                               reduceByKeyCompactFunctionName(keyType),
+                               "reduce-by-key compact");
+}
+
+void launchCompact(BufferParam input, BufferParam counts, BufferParam output,
+                   BufferParam offsets, dim_t length, dim_t stride,
+                   af_dtype type, CompactMode mode, bool scatter) {
+    const char* name = nullptr;
+    switch (type) {
+        case f32: name = "compact_float"; break;
+        case c32: name = "compact_cfloat"; break;
+        case s32: name = "compact_int"; break;
+        case u32: name = "compact_uint"; break;
+        case s64: name = "compact_long"; break;
+        case u64: name = "compact_ulong"; break;
+        case s16: name = "compact_short"; break;
+        case u16: name = "compact_ushort"; break;
+        case b8:
+        case s8: name = "compact_char"; break;
+        case u8: name = "compact_uchar"; break;
+        default: AF_ERROR("Unsupported Metal compaction type", AF_ERR_TYPE);
     }
-    const std::string scatterName = std::string(name) + "_scatter";
-    const std::string offsetsName = std::string(name) + "_offsets";
-    const af::dim4 flatDims(length);
-    const af::dim4 flatStrides(1, length, length, length);
-    const size_t bytes = length * sizeof(uint32_t);
-    launchSingleInputKernel(offsets, bytes, flatDims, inputKeys, sizeof(uint32_t),
-                            &p, sizeof(p), name, "reduce-by-key flags");
-    launchMetalScan(prefix, bytes, flatDims, flatStrides, offsets,
-                    sizeof(uint32_t), flatStrides, 0, u32, u32, 0, true);
-    launchTwoInputKernel(outputKeys, bytes, inputKeys, sizeof(uint32_t), prefix,
-                         bytes, &p, sizeof(p), length, scatterName.c_str(),
-                         "reduce-by-key scatter");
-    launchTwoInputKernel(offsets, bytes, inputKeys, sizeof(uint32_t), prefix,
-                         bytes, &p, sizeof(p), length, offsetsName.c_str(),
-                         "reduce-by-key offsets");
+    struct {
+        uint64_t length;
+        int64_t stride;
+        CompactMode mode;
+        uint32_t scatter;
+    } p{static_cast<uint64_t>(length), stride, mode, scatter};
+    auto* pipeline = metalPipeline(name);
+    auto command = NS::RetainPtr(metalCommandQueue()->commandBuffer());
+    auto encoder = command ? NS::RetainPtr(command->computeCommandEncoder()) : nullptr;
+    if (!encoder) AF_ERROR("Could not encode Metal compaction", AF_ERR_RUNTIME);
+    encoder->setComputePipelineState(pipeline);
+    encoder->setBuffer(input.buffer, input.offset, 0);
+    encoder->setBuffer(counts.buffer, counts.offset, 1);
+    // Unused output bindings are ignored by the count pass.
+    if (!output.buffer) output = counts;
+    if (!offsets.buffer) offsets = counts;
+    encoder->setBuffer(output.buffer, output.offset, 2);
+    encoder->setBuffer(offsets.buffer, offsets.offset, 3);
+    encoder->setBytes(&p, sizeof(p), 4);
+    encoder->dispatchThreadgroups(
+        MTL::Size((length + compactBlock - 1) / compactBlock, 1, 1),
+        MTL::Size(256, 1, 1));
+    encoder->endEncoding();
+    submitCommandBuffer(command.get());
 }
 
 void launchMetalReduceByKey(
