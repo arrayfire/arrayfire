@@ -71,6 +71,59 @@ float2 scanCombine(const float2 lhs, const float2 rhs,
     return lhs + rhs;
 }
 
+// Shuffle through 32-bit words so 64-bit and complex values retain their bits.
+uint scanShuffle(uint value, uint lane) { return simd_shuffle(value, ushort(lane)); }
+int scanShuffle(int value, uint lane) {
+    return as_type<int>(scanShuffle(as_type<uint>(value), lane));
+}
+float scanShuffle(float value, uint lane) {
+    return as_type<float>(scanShuffle(as_type<uint>(value), lane));
+}
+uint2 scanShuffleWords(uint2 value, uint lane) {
+    return uint2(scanShuffle(value.x, lane), scanShuffle(value.y, lane));
+}
+long scanShuffle(long value, uint lane) {
+    return as_type<long>(scanShuffleWords(as_type<uint2>(value), lane));
+}
+ulong scanShuffle(ulong value, uint lane) {
+    return as_type<ulong>(scanShuffleWords(as_type<uint2>(value), lane));
+}
+float2 scanShuffle(float2 value, uint lane) {
+    return as_type<float2>(scanShuffleWords(as_type<uint2>(value), lane));
+}
+
+// Each SIMD group scans independently. The first SIMD group then scans
+// their totals, which are used as carries by the remaining groups.
+template<typename T>
+T scanLanePrefix(T value, threadgroup T* totals, uint lane, uint simdLane,
+                 uint simdWidth, uint operation) {
+    const uint simdGroup = lane / simdWidth;
+    for (uint offset = 1; offset < simdWidth; offset <<= 1) {
+        T left = scanShuffle(value, simdLane >= offset ? simdLane - offset : 0);
+        if (simdLane >= offset) value = scanCombine(left, value, operation);
+    }
+    if (simdLane == simdWidth - 1) totals[simdGroup] = value;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simdGroup == 0) {
+        const uint groups = 256 / simdWidth;
+        T groupValue = value;
+        if (simdLane < groups) groupValue = totals[simdLane];
+        for (uint offset = 1; offset < groups; offset <<= 1) {
+            T left = scanShuffle(groupValue, simdLane >= offset ? simdLane - offset : 0);
+            if (simdLane >= offset && simdLane < groups)
+                groupValue = scanCombine(left, groupValue, operation);
+        }
+        if (simdLane < groups) totals[simdLane] = groupValue;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    T previous = scanShuffle(value, simdLane > 0 ? simdLane - 1 : 0);
+    // The first lane has no previous lane. Its caller supplies the identity.
+    if (simdLane == 0 && simdGroup > 0) return totals[simdGroup - 1];
+    if (simdLane > 0 && simdGroup > 0)
+        return scanCombine(totals[simdGroup - 1], previous, operation);
+    return previous;
+}
+
 #define DEFINE_SCAN_PARALLEL(NAME, INPUT_TYPE, OUTPUT_TYPE, ONE, MINIMUM,    \
                              MAXIMUM)                                         \
 kernel void NAME##_tile(                                                    \
@@ -79,7 +132,9 @@ kernel void NAME##_tile(                                                    \
     device OUTPUT_TYPE* tileTotals [[buffer(2)]],                            \
     constant ScanParams& params [[buffer(3)]],                               \
     uint3 group [[threadgroup_position_in_grid]],                            \
-    uint lane [[thread_index_in_threadgroup]]) {                             \
+    uint lane [[thread_index_in_threadgroup]],                             \
+    uint simdLane [[thread_index_in_simdgroup]],                            \
+    uint simdWidth [[threads_per_simdgroup]]) {                             \
     constexpr ulong tileLength = 4096;                                       \
     constexpr uint lanes = 256;                                              \
     constexpr uint valuesPerLane = 16;                                      \
@@ -130,26 +185,15 @@ kernel void NAME##_tile(                                                    \
         laneAggregate = scanCombine(laneAggregate, value, params.operation);\
         if (params.inclusive) localPrefixes[j] = laneAggregate;             \
     }                                                                       \
-    threadgroup OUTPUT_TYPE aggregates[lanes];                              \
-    aggregates[lane] = laneAggregate;                                       \
-    threadgroup_barrier(mem_flags::mem_threadgroup);                        \
-    for (uint offset = 1; offset < lanes; offset <<= 1) {                   \
-        OUTPUT_TYPE left = OUTPUT_TYPE(0);                                  \
-        if (params.operation == SCAN_MUL) left = (ONE);                     \
-        if (params.operation == SCAN_MIN) left = (MINIMUM);                 \
-        if (params.operation == SCAN_MAX) left = (MAXIMUM);                 \
-        if (lane >= offset) left = aggregates[lane - offset];               \
-        threadgroup_barrier(mem_flags::mem_threadgroup);                    \
-        if (lane >= offset)                                                 \
-            aggregates[lane] =                                              \
-                scanCombine(left, aggregates[lane], params.operation);      \
-        threadgroup_barrier(mem_flags::mem_threadgroup);                    \
+    threadgroup OUTPUT_TYPE aggregates[16];                                 \
+    OUTPUT_TYPE laneCarry = scanLanePrefix(laneAggregate, aggregates, lane, \
+        simdLane, simdWidth, params.operation);                             \
+    if (lane == 0) {                                                        \
+        laneCarry = OUTPUT_TYPE(0);                                        \
+        if (params.operation == SCAN_MUL) laneCarry = (ONE);               \
+        if (params.operation == SCAN_MIN) laneCarry = (MINIMUM);           \
+        if (params.operation == SCAN_MAX) laneCarry = (MAXIMUM);           \
     }                                                                       \
-    OUTPUT_TYPE laneCarry = OUTPUT_TYPE(0);                                 \
-    if (params.operation == SCAN_MUL) laneCarry = (ONE);                    \
-    if (params.operation == SCAN_MIN) laneCarry = (MINIMUM);                \
-    if (params.operation == SCAN_MAX) laneCarry = (MAXIMUM);                \
-    if (lane > 0) laneCarry = aggregates[lane - 1];                         \
     for (uint j = 0; j < valuesPerLane; ++j) {                             \
         const ulong position = tileBegin + ulong(lane) * valuesPerLane + j; \
         if (position < length) {                                            \
@@ -161,7 +205,7 @@ kernel void NAME##_tile(                                                    \
         }                                                                   \
     }                                                                       \
     if (lane == 0)                                                          \
-        tileTotals[ulong(group.y) * tileCount + group.x] = aggregates[255];  \
+        tileTotals[ulong(group.y) * tileCount + group.x] = aggregates[256 / simdWidth - 1];\
 }                                                                           \
 kernel void NAME##_apply(                                                  \
     const device OUTPUT_TYPE* tilePrefixes [[buffer(0)]],                   \
@@ -228,7 +272,9 @@ kernel void NAME##_totals_scan(                                            \
     device OUTPUT_TYPE* blockTotals [[buffer(2)]],                           \
     constant ScanTotalsParams& params [[buffer(3)]],                         \
     uint3 group [[threadgroup_position_in_grid]],                            \
-    uint lane [[thread_index_in_threadgroup]]) {                             \
+    uint lane [[thread_index_in_threadgroup]],                             \
+    uint simdLane [[thread_index_in_simdgroup]],                            \
+    uint simdWidth [[threads_per_simdgroup]]) {                             \
     constexpr ulong totalsPerBlock = 4096;                                   \
     constexpr uint lanes = 256;                                              \
     constexpr uint valuesPerLane = 16;                                      \
@@ -254,26 +300,15 @@ kernel void NAME##_totals_scan(                                            \
         laneAggregate = scanCombine(laneAggregate, value, params.operation);\
         localPrefixes[j] = laneAggregate;                                   \
     }                                                                       \
-    threadgroup OUTPUT_TYPE aggregates[lanes];                              \
-    aggregates[lane] = laneAggregate;                                       \
-    threadgroup_barrier(mem_flags::mem_threadgroup);                        \
-    for (uint offset = 1; offset < lanes; offset <<= 1) {                   \
-        OUTPUT_TYPE left = OUTPUT_TYPE(0);                                  \
-        if (params.operation == SCAN_MUL) left = (ONE);                     \
-        if (params.operation == SCAN_MIN) left = (MINIMUM);                 \
-        if (params.operation == SCAN_MAX) left = (MAXIMUM);                 \
-        if (lane >= offset) left = aggregates[lane - offset];               \
-        threadgroup_barrier(mem_flags::mem_threadgroup);                    \
-        if (lane >= offset)                                                 \
-            aggregates[lane] =                                              \
-                scanCombine(left, aggregates[lane], params.operation);      \
-        threadgroup_barrier(mem_flags::mem_threadgroup);                    \
+    threadgroup OUTPUT_TYPE aggregates[16];                                 \
+    OUTPUT_TYPE laneCarry = scanLanePrefix(laneAggregate, aggregates, lane, \
+        simdLane, simdWidth, params.operation);                             \
+    if (lane == 0) {                                                        \
+        laneCarry = OUTPUT_TYPE(0);                                        \
+        if (params.operation == SCAN_MUL) laneCarry = (ONE);               \
+        if (params.operation == SCAN_MIN) laneCarry = (MINIMUM);           \
+        if (params.operation == SCAN_MAX) laneCarry = (MAXIMUM);           \
     }                                                                       \
-    OUTPUT_TYPE laneCarry = OUTPUT_TYPE(0);                                 \
-    if (params.operation == SCAN_MUL) laneCarry = (ONE);                    \
-    if (params.operation == SCAN_MIN) laneCarry = (MINIMUM);                \
-    if (params.operation == SCAN_MAX) laneCarry = (MAXIMUM);                \
-    if (lane > 0) laneCarry = aggregates[lane - 1];                         \
     for (uint j = 0; j < valuesPerLane; ++j) {                             \
         const ulong position = ulong(lane) * valuesPerLane + j;             \
         if (position < blockLength)                                          \
@@ -282,7 +317,7 @@ kernel void NAME##_totals_scan(                                            \
                            params.operation);                               \
     }                                                                       \
     if (lane == 0)                                                          \
-        blockTotals[blockTotalsBase + group.x] = aggregates[255];            \
+        blockTotals[blockTotalsBase + group.x] = aggregates[256 / simdWidth - 1];\
 }
 
 DEFINE_SCAN_PARALLEL(scan_float_float, float, float, 1.0f, INFINITY,

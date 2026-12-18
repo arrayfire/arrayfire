@@ -139,6 +139,71 @@ void sbkStoreSummary(
                    (summary.valid ? 2u : 0u);
 }
 
+// Shuffle through 32-bit words so 64-bit and complex values retain their bits.
+uint sbkShuffle(uint value, uint lane) { return simd_shuffle(value, ushort(lane)); }
+int sbkShuffle(int value, uint lane) {
+    return as_type<int>(sbkShuffle(as_type<uint>(value), lane));
+}
+float sbkShuffle(float value, uint lane) {
+    return as_type<float>(sbkShuffle(as_type<uint>(value), lane));
+}
+uint2 sbkShuffleWords(uint2 value, uint lane) {
+    return uint2(sbkShuffle(value.x, lane), sbkShuffle(value.y, lane));
+}
+long sbkShuffle(long value, uint lane) {
+    return as_type<long>(sbkShuffleWords(as_type<uint2>(value), lane));
+}
+ulong sbkShuffle(ulong value, uint lane) {
+    return as_type<ulong>(sbkShuffleWords(as_type<uint2>(value), lane));
+}
+float2 sbkShuffle(float2 value, uint lane) {
+    return as_type<float2>(sbkShuffleWords(as_type<uint2>(value), lane));
+}
+
+template<typename K, typename V>
+ScanByKeySummary<K, V> sbkShuffleSummary(ScanByKeySummary<K, V> value, uint lane) {
+    value.firstKey = sbkShuffle(value.firstKey, lane);
+    value.lastKey = sbkShuffle(value.lastKey, lane);
+    value.trailingAggregate = sbkShuffle(value.trailingAggregate, lane);
+    value.leadingLength = sbkShuffle(value.leadingLength, lane);
+    value.allSameKey = sbkShuffle(value.allSameKey, lane);
+    value.valid = sbkShuffle(value.valid, lane);
+    return value;
+}
+
+// Return the exclusive prefix for this lane and store inclusive SIMD-group totals.
+template<typename K, typename V>
+ScanByKeySummary<K, V> sbkLanePrefix(
+    ScanByKeySummary<K, V> value, threadgroup ScanByKeySummary<K, V>* totals,
+    V identity, uint lane, uint simdLane, uint simdWidth, uint operation) {
+    const uint group = lane / simdWidth;
+    for (uint offset = 1; offset < simdWidth; offset <<= 1) {
+        const ScanByKeySummary<K, V> left = sbkShuffleSummary(
+            value, simdLane >= offset ? simdLane - offset : 0);
+        if (simdLane >= offset) value = sbkConcatSummaries(left, value, operation);
+    }
+    if (simdLane == simdWidth - 1) totals[group] = value;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (group == 0) {
+        const uint groups = 256 / simdWidth;
+        ScanByKeySummary<K, V> groupValue = value;
+        if (simdLane < groups) groupValue = totals[simdLane];
+        for (uint offset = 1; offset < groups; offset <<= 1) {
+            const ScanByKeySummary<K, V> left = sbkShuffleSummary(
+                groupValue, simdLane >= offset ? simdLane - offset : 0);
+            if (simdLane >= offset && simdLane < groups)
+                groupValue = sbkConcatSummaries(left, groupValue, operation);
+        }
+        if (simdLane < groups) totals[simdLane] = groupValue;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ScanByKeySummary<K, V> previous = sbkShuffleSummary(
+        value, simdLane > 0 ? simdLane - 1 : 0);
+    if (simdLane == 0) previous = sbkInvalidSummary<K, V>(identity);
+    if (group > 0) previous = sbkConcatSummaries(totals[group - 1], previous, operation);
+    return previous;
+}
+
 #define DEFINE_SCAN_BY_KEY_PARALLEL(NAME, KEY_TYPE, VALUE_TYPE, ONE, MINIMUM, \
                                     MAXIMUM)                                \
 kernel void NAME##_tile_scan(                                               \
@@ -152,7 +217,9 @@ kernel void NAME##_tile_scan(                                               \
     device uint* tileFlags [[buffer(7)]],                                    \
     constant ScanByKeyParams& params [[buffer(8)]],                         \
     uint3 group [[threadgroup_position_in_grid]],                           \
-    uint lane [[thread_index_in_threadgroup]]) {                            \
+    uint lane [[thread_index_in_threadgroup]],                           \
+    uint simdLane [[thread_index_in_simdgroup]],                            \
+    uint simdWidth [[threads_per_simdgroup]]) {                             \
     const ulong total = params.dims[0] * params.dims[1] * params.dims[2] *  \
                         params.dims[3];                                     \
     const ulong length = params.dims[params.dimension];                     \
@@ -230,24 +297,11 @@ kernel void NAME##_tile_scan(                                               \
         if (params.inclusive) output[outputIndex] = accumulated;           \
         previousKey = key;                                                 \
     }                                                                       \
-    threadgroup ScanByKeySummary<KEY_TYPE, VALUE_TYPE> laneSummaries[256]; \
-    laneSummaries[lane] = localSummary;                                    \
-    threadgroup_barrier(mem_flags::mem_threadgroup);                        \
-    for (uint offset = 1; offset < 256; offset <<= 1) {                    \
-        ScanByKeySummary<KEY_TYPE, VALUE_TYPE> left =                       \
-            sbkInvalidSummary<KEY_TYPE, VALUE_TYPE>(identity);             \
-        if (lane >= offset) left = laneSummaries[lane - offset];           \
-        const ScanByKeySummary<KEY_TYPE, VALUE_TYPE> right =                \
-            laneSummaries[lane];                                           \
-        threadgroup_barrier(mem_flags::mem_threadgroup);                    \
-        if (lane >= offset)                                                \
-            laneSummaries[lane] = sbkConcatSummaries(                      \
-                left, right, params.operation);                            \
-        threadgroup_barrier(mem_flags::mem_threadgroup);                    \
-    }                                                                       \
+    threadgroup ScanByKeySummary<KEY_TYPE, VALUE_TYPE> laneSummaries[16];   \
+    const ScanByKeySummary<KEY_TYPE, VALUE_TYPE> previousLane =             \
+        sbkLanePrefix(localSummary, laneSummaries, identity, lane,          \
+                      simdLane, simdWidth, params.operation);               \
     if (localSummary.valid && lane > 0) {                                  \
-        const ScanByKeySummary<KEY_TYPE, VALUE_TYPE> previousLane =         \
-            laneSummaries[lane - 1];                                       \
         if (previousLane.valid &&                                          \
             previousLane.lastKey == localSummary.firstKey) {              \
             for (uint j = 0; j < localSummary.leadingLength; ++j) {         \
@@ -264,7 +318,7 @@ kernel void NAME##_tile_scan(                                               \
     if (lane == 255) {                                                      \
         const ulong summaryIndex = ulong(group.y) * tileCount + group.x;   \
         const ScanByKeySummary<KEY_TYPE, VALUE_TYPE> tileSummary =          \
-            laneSummaries[255];                                            \
+            laneSummaries[256 / simdWidth - 1];                             \
         tileFirstKeys[summaryIndex] = tileSummary.firstKey;                \
         tileLastKeys[summaryIndex] = tileSummary.lastKey;                  \
         tileTrailingAggregates[summaryIndex] =                              \
@@ -292,7 +346,9 @@ kernel void NAME##_totals_scan(                                            \
     device uint* blockFlags [[buffer(14)]],                                 \
     constant ScanByKeyTotalsParams& params [[buffer(15)]],                  \
     uint3 group [[threadgroup_position_in_grid]],                           \
-    uint lane [[thread_index_in_threadgroup]]) {                            \
+    uint lane [[thread_index_in_threadgroup]],                           \
+    uint simdLane [[thread_index_in_simdgroup]],                            \
+    uint simdWidth [[threads_per_simdgroup]]) {                             \
     if (ulong(group.x) >= params.blockCount) return;                        \
     VALUE_TYPE identity = VALUE_TYPE(0);                                   \
     if (params.operation == SBK_MUL) identity = (ONE);                     \
@@ -312,24 +368,10 @@ kernel void NAME##_totals_scan(                                            \
         laneSummary = sbkConcatSummaries(laneSummary, next,                 \
                                          params.operation);                 \
     }                                                                       \
-    threadgroup ScanByKeySummary<KEY_TYPE, VALUE_TYPE> laneSummaries[256]; \
-    laneSummaries[lane] = laneSummary;                                     \
-    threadgroup_barrier(mem_flags::mem_threadgroup);                        \
-    for (uint offset = 1; offset < 256; offset <<= 1) {                    \
-        ScanByKeySummary<KEY_TYPE, VALUE_TYPE> left =                       \
-            sbkInvalidSummary<KEY_TYPE, VALUE_TYPE>(identity);             \
-        if (lane >= offset) left = laneSummaries[lane - offset];           \
-        const ScanByKeySummary<KEY_TYPE, VALUE_TYPE> right =                \
-            laneSummaries[lane];                                           \
-        threadgroup_barrier(mem_flags::mem_threadgroup);                    \
-        if (lane >= offset)                                                \
-            laneSummaries[lane] = sbkConcatSummaries(                      \
-                left, right, params.operation);                            \
-        threadgroup_barrier(mem_flags::mem_threadgroup);                    \
-    }                                                                       \
+    threadgroup ScanByKeySummary<KEY_TYPE, VALUE_TYPE> laneSummaries[16];   \
     const ScanByKeySummary<KEY_TYPE, VALUE_TYPE> previousLane =             \
-        lane == 0 ? sbkInvalidSummary<KEY_TYPE, VALUE_TYPE>(identity)       \
-                  : laneSummaries[lane - 1];                                \
+        sbkLanePrefix(laneSummary, laneSummaries, identity, lane,           \
+                      simdLane, simdWidth, params.operation);               \
     ScanByKeySummary<KEY_TYPE, VALUE_TYPE> localPrefix =                    \
         sbkInvalidSummary<KEY_TYPE, VALUE_TYPE>(identity);                 \
     for (uint j = 0; j < 16; ++j) {                                       \
@@ -354,7 +396,7 @@ kernel void NAME##_totals_scan(                                            \
                                  group.x;                                   \
         sbkStoreSummary(blockFirstKeys, blockLastKeys,                     \
                         blockTrailingAggregates, blockLeadingLengths,       \
-                        blockFlags, blockIndex, laneSummaries[255]);        \
+                        blockFlags, blockIndex, laneSummaries[256 / simdWidth - 1]);\
     }                                                                       \
 }                                                                           \
 kernel void NAME##_carry_apply(                                            \
