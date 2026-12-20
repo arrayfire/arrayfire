@@ -13,7 +13,6 @@
 #include <common/cast.hpp>
 #include <common/err_common.hpp>
 #include <common/half.hpp>
-#include <copy.hpp>
 #include <kernel/dot.hpp>
 #include <platform.hpp>
 #include <types.hpp>
@@ -35,7 +34,7 @@ template<typename Ti, typename To>
 void gemm(Array<To> &out, af_mat_prop optLhs, af_mat_prop optRhs,
           const To *alpha, const Array<Ti> &lhs, const Array<Ti> &rhs,
           const To *beta) {
-    if constexpr (std::is_same_v<Ti, float> ||
+    if constexpr (std::is_same_v<Ti, float> || std::is_same_v<Ti, half> ||
                   std::is_same_v<Ti, cfloat>) {
         getQueue().enqueueNative(kernel::gemmMetal<Ti>, out, optLhs, optRhs,
                                  alpha, lhs, rhs, beta);
@@ -43,18 +42,6 @@ void gemm(Array<To> &out, af_mat_prop optLhs, af_mat_prop optRhs,
         AF_ERROR("Input type is not supported by the Metal GEMM kernel",
                  AF_ERR_NOT_SUPPORTED);
     }
-}
-
-template<>
-void gemm<half>(Array<half> &out, af_mat_prop optLhs, af_mat_prop optRhs,
-                const half *alpha, const Array<half> &lhs,
-                const Array<half> &rhs, const half *beta) {
-    Array<float> outArr    = createValueArray<float>(out.dims(), 0);
-    const auto float_alpha = static_cast<float>(*alpha);
-    const auto float_beta  = static_cast<float>(*beta);
-    gemm<float>(outArr, optLhs, optRhs, &float_alpha, cast<float>(lhs),
-                cast<float>(rhs), &float_beta);
-    copyArray(out, outArr);
 }
 
 template<>
@@ -94,6 +81,7 @@ Array<half> dot<half>(const Array<half> &lhs, const Array<half> &rhs,
                              const Array<TYPE> &lhs, const Array<TYPE> &rhs, \
                              const TYPE *beta)
 
+INSTANTIATE_GEMM(half);
 INSTANTIATE_GEMM(float);
 INSTANTIATE_GEMM(cfloat);
 INSTANTIATE_GEMM(double);

@@ -22,7 +22,6 @@
 #include <metal_kernel_headers/canny.hpp>
 #include <metal_kernel_headers/convolve.hpp>
 #include <metal_kernel_headers/copy.hpp>
-#include <metal_kernel_headers/cholesky.hpp>
 #include <metal_kernel_headers/diagonal.hpp>
 #include <metal_kernel_headers/diff.hpp>
 #include <metal_kernel_headers/dot.hpp>
@@ -42,7 +41,6 @@
 #include <metal_kernel_headers/join.hpp>
 #include <metal_kernel_headers/lookup.hpp>
 #include <metal_kernel_headers/lu.hpp>
-#include <metal_kernel_headers/solve.hpp>
 #include <metal_kernel_headers/match_template.hpp>
 #include <metal_kernel_headers/mean.hpp>
 #include <metal_kernel_headers/meanshift.hpp>
@@ -51,7 +49,6 @@
 #include <metal_kernel_headers/morph.hpp>
 #include <metal_kernel_headers/nearest_neighbour.hpp>
 #include <metal_kernel_headers/orb.hpp>
-#include <metal_kernel_headers/qr.hpp>
 #include <metal_kernel_headers/pad_borders.hpp>
 #include <metal_kernel_headers/random_engine.hpp>
 #include <metal_kernel_headers/range.hpp>
@@ -67,13 +64,10 @@
 #include <metal_kernel_headers/sift.hpp>
 #include <metal_kernel_headers/sobel.hpp>
 #include <metal_kernel_headers/sort.hpp>
-#include <metal_kernel_headers/sort_by_key.hpp>
-#include <metal_kernel_headers/sort_helper.hpp>
 #include <metal_kernel_headers/sparse.hpp>
 #include <metal_kernel_headers/sparse_blas.hpp>
 #include <metal_kernel_headers/sparse_arith.hpp>
 #include <metal_kernel_headers/susan.hpp>
-#include <metal_kernel_headers/svd.hpp>
 #include <metal_kernel_headers/tile.hpp>
 #include <metal_kernel_headers/topk.hpp>
 #include <metal_kernel_headers/transform.hpp>
@@ -98,7 +92,6 @@ const std::string computeSourceStorage = [] {
     };
 
     append(copy_metal_src);
-    append(cholesky_metal_src);
     append(anisotropic_diffusion_metal_src);
     append(Array_metal_src);
     append(approx_metal_src);
@@ -129,7 +122,6 @@ const std::string computeSourceStorage = [] {
     append(join_metal_src);
     append(lookup_metal_src);
     append(lu_metal_src);
-    append(solve_metal_src);
     append(match_template_metal_src);
     append(moments_metal_src);
     append(morph_metal_src);
@@ -138,7 +130,6 @@ const std::string computeSourceStorage = [] {
     append(medfilt_metal_src);
     append(nearest_neighbour_metal_src);
     append(orb_metal_src);
-    append(qr_metal_src);
     append(pad_borders_metal_src);
     append(diagonal_metal_src);
     append(diff_metal_src);
@@ -152,14 +143,11 @@ const std::string computeSourceStorage = [] {
     append(histogram_metal_src);
     append(harris_metal_src);
     append(sobel_metal_src);
-    append(sort_helper_metal_src);
     append(sort_metal_src);
-    append(sort_by_key_metal_src);
     append(sparse_metal_src);
     append(sparse_blas_metal_src);
     append(sparse_arith_metal_src);
     append(susan_metal_src);
-    append(svd_metal_src);
     append(transpose_metal_src);
     append(transform_metal_src);
     append(unwrap_metal_src);
@@ -265,7 +253,8 @@ void launchSingleInputKernel(BufferParam output, const size_t outputBytes,
                              const af::dim4& outputDims, BufferParam input,
                              const size_t inputBytes, const void* params,
                              const size_t paramsBytes, const char* functionName,
-                             const char* operationName) {
+                             const char* operationName,
+                             std::shared_ptr<MTL::Buffer> inputLifetime) {
     if (outputBytes == 0) return;
     UNUSED(inputBytes);
     if (!input.buffer || !output.buffer)
@@ -290,6 +279,12 @@ void launchSingleInputKernel(BufferParam output, const size_t outputBytes,
         std::min<NS::UInteger>(256, pipeline->maxTotalThreadsPerThreadgroup());
     encoder->dispatchThreads(MTL::Size(total, 1, 1), MTL::Size(width, 1, 1));
     encoder->endEncoding();
+    if (inputLifetime) {
+        commandBuffer->addCompletedHandler(
+            [lifetime = std::move(inputLifetime)](MTL::CommandBuffer*) {
+                static_cast<void>(lifetime);
+            });
+    }
     submitCommandBuffer(commandBuffer.get());
     if (commandBuffer->status() == MTL::CommandBufferStatusError) {
         const std::string fallback =
@@ -477,49 +472,6 @@ void launchFourInputThreeOutputKernel(
             std::string("Metal ") + operationName + " dispatch failed";
         const std::string message =
             description(commandBuffer->error(), fallback.c_str());
-        AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
-    }
-}
-
-void launchFloodFillKernel(BufferParam output, const size_t outputBytes,
-                           BufferParam image, const size_t imageBytes,
-                           BufferParam seedX, const size_t seedXBytes,
-                           BufferParam seedY, const size_t seedYBytes,
-                           const void* params, const size_t paramsBytes,
-                           const void* newValue, const void* lower,
-                           const void* upper, const size_t valueBytes,
-                           const char* functionName) {
-    if (outputBytes == 0) return;
-    UNUSED(imageBytes);
-    UNUSED(seedXBytes);
-    UNUSED(seedYBytes);
-    if (!image.buffer || !seedX.buffer || !seedY.buffer || !output.buffer)
-        AF_ERROR("Could not allocate Metal buffers", AF_ERR_NO_MEM);
-
-    auto commandBuffer =
-        NS::RetainPtr(metalCommandQueue()->commandBuffer());
-    auto encoder = commandBuffer
-                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
-                       : nullptr;
-    if (!commandBuffer || !encoder)
-        AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
-
-    auto* pipeline = metalPipeline(functionName);
-    encoder->setComputePipelineState(pipeline);
-    encoder->setBuffer(image.buffer, image.offset, 0);
-    encoder->setBuffer(seedX.buffer, seedX.offset, 1);
-    encoder->setBuffer(seedY.buffer, seedY.offset, 2);
-    encoder->setBuffer(output.buffer, output.offset, 3);
-    encoder->setBytes(params, paramsBytes, 4);
-    encoder->setBytes(newValue, valueBytes, 5);
-    encoder->setBytes(lower, valueBytes, 6);
-    encoder->setBytes(upper, valueBytes, 7);
-    encoder->dispatchThreads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
-    encoder->endEncoding();
-    submitCommandBuffer(commandBuffer.get());
-    if (commandBuffer->status() == MTL::CommandBufferStatusError) {
-        const std::string message = description(
-            commandBuffer->error(), "Metal flood fill dispatch failed");
         AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
     }
 }

@@ -41,7 +41,6 @@ void assignMetal(Param<T> output, const af::dim4 dataDims, CParam<T> rhs,
                  const std::vector<af_seq> sequences,
                  const std::vector<CParam<uint>> indexArrays) {
     const af::dim4 offsets = toOffset(sequences, dataDims);
-    const af::dim4 destinationStrides = toStride(sequences, dataDims);
     std::array<bool, 4> sequenceFlags{};
     std::array<BufferParam, 4> indexBuffers{};
     std::array<dim_t, 4> indexOffsets{};
@@ -49,6 +48,10 @@ void assignMetal(Param<T> output, const af::dim4 dataDims, CParam<T> rhs,
     for (int i = 0; i < 4; ++i) {
         sequenceFlags[i] = isSequence[i];
         if (isSequence[i]) {
+            // A sequence indexes coordinates directly. A span has step zero.
+            indexStrides[i] = sequences[i].step == 0
+                                  ? 1
+                                  : static_cast<dim_t>(sequences[i].step);
             indexBuffers[i] = {rhs.getBuffer(), 0};
         } else {
             indexBuffers[i] = {indexArrays[i].getBuffer(), 0};
@@ -59,7 +62,7 @@ void assignMetal(Param<T> output, const af::dim4 dataDims, CParam<T> rhs,
     launchMetalAssign(
         {output.getBuffer(), 0},
         static_cast<size_t>(output.dims().elements()) * sizeof(T),
-        output.dims(), destinationStrides, output.getOffset(),
+        output.dims(), output.strides(), output.getOffset(),
         {rhs.getBuffer(), 0},
         static_cast<size_t>(rhs.dims().elements()) * sizeof(T), rhs.dims(),
         rhs.strides(), rhs.getOffset(), offsets, sequenceFlags, indexBuffers,

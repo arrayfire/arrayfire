@@ -20,12 +20,87 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace arrayfire {
 namespace metal {
 namespace kernel {
+
+namespace {
+
+struct HistogramZeroParams {
+    uint64_t count;
+};
+
+const char* floodFillStepKernelName(const af_dtype type) noexcept {
+    switch (type) {
+        case f32: return "flood_fill_step_float";
+        case u32: return "flood_fill_step_uint";
+        case u16: return "flood_fill_step_ushort";
+        case u8: return "flood_fill_step_uchar";
+        default: return nullptr;
+    }
+}
+
+const char* floodFillFinalizeKernelName(const af_dtype type) noexcept {
+    switch (type) {
+        case f32: return "flood_fill_finalize_float";
+        case u32: return "flood_fill_finalize_uint";
+        case u16: return "flood_fill_finalize_ushort";
+        case u8: return "flood_fill_finalize_uchar";
+        default: return nullptr;
+    }
+}
+
+const char* morph2dTiledFunctionName(const af_dtype type) noexcept {
+    switch (type) {
+        case f32: return "morph2d_tiled_float";
+        case s32: return "morph2d_tiled_int";
+        case u32: return "morph2d_tiled_uint";
+        case s8: return "morph2d_tiled_char";
+        case u8:
+        case b8: return "morph2d_tiled_uchar";
+        case s16: return "morph2d_tiled_short";
+        case u16: return "morph2d_tiled_ushort";
+        default: return nullptr;
+    }
+}
+
+const char* morphChunkedFunctionName(const af_dtype type) noexcept {
+    switch (type) {
+        case f32: return "morph_chunked_float";
+        case s32: return "morph_chunked_int";
+        case u32: return "morph_chunked_uint";
+        case s8: return "morph_chunked_char";
+        case u8:
+        case b8: return "morph_chunked_uchar";
+        case s16: return "morph_chunked_short";
+        case u16: return "morph_chunked_ushort";
+        default: return nullptr;
+    }
+}
+
+const char* bilateralTiledFunctionName(const af_dtype inputType,
+                                       const af_dtype outputType) noexcept {
+    if (outputType != f32) return nullptr;
+    switch (inputType) {
+        case f32: return "bilateral_tiled_float";
+        case s32: return "bilateral_tiled_int";
+        case u32: return "bilateral_tiled_uint";
+        case s8: return "bilateral_tiled_char";
+        case u8:
+        case b8: return "bilateral_tiled_uchar";
+        case s16: return "bilateral_tiled_short";
+        case u16: return "bilateral_tiled_ushort";
+        default: return nullptr;
+    }
+}
+
+}  // namespace
 
 bool supportsMetalHistogram(const af_dtype type) noexcept {
     return histogramFunctionName(type) != nullptr;
@@ -47,10 +122,31 @@ void launchMetalHistogram(BufferParam output, const size_t outputBytes,
     params.minValue = static_cast<float>(minValue);
     params.maxValue = static_cast<float>(maxValue);
     params.linear   = linear;
-    const af::dim4 dispatchDims(1, 1, inputDims[2], inputDims[3]);
-    launchSingleInputKernel(output, outputBytes, dispatchDims, input,
-                            inputBytes, &params, sizeof(params),
-                            histogramFunctionName(type), "histogram");
+
+    const size_t planeCount = static_cast<size_t>(inputDims[0]) *
+                              static_cast<size_t>(inputDims[1]);
+    const size_t batchCount = static_cast<size_t>(inputDims[2]) *
+                              static_cast<size_t>(inputDims[3]);
+
+    const char* functionName = histogramFunctionName(type);
+    const auto* pipeline = metalPipeline(functionName);
+    const size_t threadgroupSize = static_cast<size_t>(
+        std::min<NS::UInteger>(256, pipeline->maxTotalThreadsPerThreadgroup()));
+    params.threadgroupSize = static_cast<uint32_t>(threadgroupSize);
+
+    HistogramZeroParams zeroParams{
+        static_cast<uint64_t>(outputBytes / sizeof(uint32_t))};
+    launchOutputKernel(output, outputBytes,
+                       static_cast<size_t>(zeroParams.count), &zeroParams,
+                       sizeof(zeroParams), "histogram_zero", "histogram zero");
+
+    const size_t groupsPerBatch =
+        (planeCount + threadgroupSize - 1) / threadgroupSize;
+    const size_t dispatchTotal =
+        groupsPerBatch * batchCount * threadgroupSize;
+    launchSingleInputKernel(output, outputBytes, af::dim4(dispatchTotal),
+                            input, inputBytes, &params, sizeof(params),
+                            functionName, "histogram");
 }
 
 bool supportsMetalMorph(const af_dtype type) noexcept {
@@ -77,10 +173,79 @@ void launchMetalMorph(BufferParam output, const size_t outputBytes,
     params.dilation = dilation;
     params.volume   = volume;
 
-    launchTwoInputKernel(
-        output, outputBytes, input, inputBytes, mask, maskBytes, &params,
-        sizeof(params), static_cast<size_t>(outputDims.elements()),
-        morphFunctionName(type), "morph");
+    if (outputBytes == 0 || outputDims.elements() == 0) return;
+    const char* functionName = volume ? morphChunkedFunctionName(type)
+                                      : morph2dTiledFunctionName(type);
+    if (!functionName) {
+        AF_ERROR("Morphology type is not supported by the Metal tiled kernel",
+                 AF_ERR_NOT_SUPPORTED);
+    }
+    if (!output.buffer || !input.buffer || !mask.buffer)
+        AF_ERROR("Could not allocate Metal morphology buffers", AF_ERR_NO_MEM);
+
+    constexpr NS::UInteger tileX = 16;
+    constexpr NS::UInteger tileY = 8;
+    constexpr size_t chunkX = 8;
+    constexpr size_t chunkY = 8;
+    constexpr size_t maxThreadgroupBytes = 16 * 1024;
+    const size_t maskWidth = static_cast<size_t>(maskDims[0]);
+    const size_t maskHeight = static_cast<size_t>(maskDims[1]);
+    const size_t maxSize = std::numeric_limits<size_t>::max();
+    const bool widthOverflow =
+        maskWidth > maxSize - (static_cast<size_t>(tileX) - 1);
+    const bool heightOverflow =
+        maskHeight > maxSize - (static_cast<size_t>(tileY) - 1);
+    bool useChunkedKernel = volume || widthOverflow || heightOverflow;
+    size_t sharedBytes =
+        (static_cast<size_t>(tileX) + chunkX - 1) *
+        (static_cast<size_t>(tileY) + chunkY - 1) * sizeof(uint32_t);
+    if (!useChunkedKernel) {
+        const size_t sharedWidth = static_cast<size_t>(tileX) + maskWidth - 1;
+        const size_t sharedHeight =
+            static_cast<size_t>(tileY) + maskHeight - 1;
+        if (sharedWidth > maxSize / sharedHeight) {
+            useChunkedKernel = true;
+        } else {
+            const size_t tileElements = sharedWidth * sharedHeight;
+            if (tileElements > maxSize / sizeof(uint32_t) ||
+                tileElements * sizeof(uint32_t) > maxThreadgroupBytes) {
+                useChunkedKernel = true;
+            } else {
+                sharedBytes = tileElements * sizeof(uint32_t);
+            }
+        }
+    }
+    if (useChunkedKernel) functionName = morphChunkedFunctionName(type);
+    const size_t groupsX =
+        (static_cast<size_t>(outputDims[0]) + tileX - 1) / tileX;
+    const size_t groupsY =
+        (static_cast<size_t>(outputDims[1]) + tileY - 1) / tileY;
+    const size_t groupsZ = static_cast<size_t>(outputDims[2]) *
+                           static_cast<size_t>(outputDims[3]);
+
+    auto commandBuffer = NS::RetainPtr(metalCommandQueue()->commandBuffer());
+    auto encoder = commandBuffer
+                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
+                       : nullptr;
+    if (!commandBuffer || !encoder)
+        AF_ERROR("Could not create a Metal morphology command encoder",
+                 AF_ERR_RUNTIME);
+    auto* pipeline = metalPipeline(functionName);
+    encoder->setComputePipelineState(pipeline);
+    encoder->setBuffer(input.buffer, input.offset, 0);
+    encoder->setBuffer(mask.buffer, mask.offset, 1);
+    encoder->setBuffer(output.buffer, output.offset, 2);
+    encoder->setBytes(&params, sizeof(params), 3);
+    encoder->setThreadgroupMemoryLength(sharedBytes, 0);
+    encoder->dispatchThreadgroups(MTL::Size(groupsX, groupsY, groupsZ),
+                                  MTL::Size(tileX, tileY, 1));
+    encoder->endEncoding();
+    submitCommandBuffer(commandBuffer.get());
+    if (commandBuffer->status() == MTL::CommandBufferStatusError) {
+        const std::string message = metalErrorDescription(
+            commandBuffer->error(), "Metal morphology dispatch failed");
+        AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
+    }
 }
 
 bool supportsMetalNearestNeighbour(const af_dtype inputType,
@@ -110,10 +275,23 @@ void launchMetalNearestNeighbour(
     params.distanceDimension = distanceDimension;
     params.distanceType      = static_cast<uint32_t>(distanceType);
 
+    const char* baseName =
+        nearestNeighbourFunctionName(inputType, outputType, distanceType);
+    const size_t count = static_cast<size_t>(outputDims.elements());
+    // A SIMD group per pair pays off for long, contiguous descriptors.
+    // Large batches already expose parallelism across pairs.
+    constexpr size_t simdWidth = 32;
+    const bool simd =
+        queryDims[distanceDimension] >= (count <= 1024 ? 2048 : 4096) &&
+        queryStrides[distanceDimension] == 1 &&
+        trainStrides[distanceDimension] == 1 &&
+        count <= std::numeric_limits<uint32_t>::max() / simdWidth &&
+        inputType != s64 && (inputType != u64 || distanceType == AF_SHD) &&
+        metalDevice()->supportsFamily(MTL::GPUFamilyApple7);
+    const std::string name = simd ? std::string(baseName) + "_simd" : baseName;
     launchTwoInputKernel(
         output, outputBytes, query, queryBytes, train, trainBytes, &params,
-        sizeof(params), static_cast<size_t>(outputDims.elements()),
-        nearestNeighbourFunctionName(inputType, outputType, distanceType),
+        sizeof(params), simd ? count * simdWidth : count, name.c_str(),
         "nearest neighbour");
 }
 
@@ -162,9 +340,67 @@ void launchMetalDot(BufferParam output, const size_t outputBytes,
     params.rhsStride    = static_cast<uint64_t>(rhsStrides[0]);
     params.conjugateLhs = lhsOption == AF_MAT_CONJ;
     params.conjugateRhs = rhsOption == AF_MAT_CONJ;
-    launchTwoInputKernel(output, outputBytes, lhs, lhsBytes, rhs, rhsBytes,
-                         &params, sizeof(params), 1, dotFunctionName(type),
-                         "dot");
+    constexpr size_t threads = 256;
+    constexpr size_t chunkSize = 4 * threads;
+    const size_t length = static_cast<size_t>(params.length);
+    UNUSED(outputBytes);
+    UNUSED(lhsBytes);
+    UNUSED(rhsBytes);
+    const char* baseName = dotFunctionName(type);
+    if (!baseName)
+        AF_ERROR("Dot type is not supported by Metal", AF_ERR_NOT_SUPPORTED);
+    const std::string partialName = std::string(baseName) + "_partial";
+    const std::string finalName = std::string(baseName) + "_final";
+    auto* partialPipeline = metalPipeline(partialName.c_str());
+    const size_t chunkCount =
+        std::max<size_t>((length + chunkSize - 1) / chunkSize, 1);
+    if (chunkCount > std::numeric_limits<uint32_t>::max())
+        AF_ERROR("Metal dot dispatch exceeds the supported grid size",
+                 AF_ERR_SIZE);
+    if (chunkCount > std::numeric_limits<size_t>::max() / sizeof(uint64_t))
+        AF_ERROR("Metal dot scratch size overflow", AF_ERR_SIZE);
+    NS::SharedPtr<MTL::Buffer> partials;
+    MTL::ComputePipelineState* finalPipeline = nullptr;
+    if (chunkCount > 1) {
+        finalPipeline = metalPipeline(finalName.c_str());
+        partials = NS::TransferPtr(metalDevice()->newBuffer(
+            chunkCount * (type == c32 ? 2 : 1) * sizeof(float),
+            MTL::ResourceStorageModePrivate));
+        if (!partials)
+            AF_ERROR("Could not allocate Metal dot scratch", AF_ERR_NO_MEM);
+    }
+
+    auto commandBuffer =
+        NS::RetainPtr(metalCommandQueue()->commandBuffer());
+    auto encoder = commandBuffer
+                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
+                       : nullptr;
+    if (!commandBuffer || !encoder)
+        AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
+    encoder->setComputePipelineState(partialPipeline);
+    encoder->setBuffer(lhs.buffer, lhs.offset, 0);
+    encoder->setBuffer(rhs.buffer, rhs.offset, 1);
+    encoder->setBuffer(partials ? partials.get() : output.buffer,
+                       partials ? 0 : output.offset, 2);
+    encoder->setBytes(&params, sizeof(params), 3);
+    encoder->dispatchThreadgroups(MTL::Size(chunkCount, 1, 1),
+                                  MTL::Size(threads, 1, 1));
+    if (partials) {
+        encoder->memoryBarrier(MTL::BarrierScopeBuffers);
+        encoder->setComputePipelineState(finalPipeline);
+        encoder->setBuffer(partials.get(), 0, 0);
+        encoder->setBuffer(output.buffer, output.offset, 1);
+        encoder->setBytes(&params, sizeof(params), 2);
+        encoder->dispatchThreadgroups(MTL::Size(1, 1, 1),
+                                      MTL::Size(threads, 1, 1));
+    }
+    encoder->endEncoding();
+    submitCommandBuffer(commandBuffer.get());
+    if (commandBuffer->status() == MTL::CommandBufferStatusError) {
+        const std::string message = metalErrorDescription(
+            commandBuffer->error(), "Metal dot dispatch failed");
+        AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
+    }
 }
 
 bool supportsMetalBilateral(const af_dtype inputType,
@@ -186,10 +422,74 @@ void launchMetalBilateral(BufferParam output, const size_t outputBytes,
     }
     params.spatialSigma   = spatialSigma;
     params.chromaticSigma = chromaticSigma;
-    launchSingleInputKernel(output, outputBytes, outputDims, input, inputBytes,
-                            &params, sizeof(params),
-                            bilateralFunctionName(inputType, outputType),
-                            "bilateral");
+    if (outputBytes == 0 || outputDims.elements() == 0) return;
+    const char* functionName =
+        bilateralTiledFunctionName(inputType, outputType);
+    if (!functionName) {
+        AF_ERROR("Bilateral filter type combination is not supported by Metal",
+                 AF_ERR_NOT_SUPPORTED);
+    }
+    if (!input.buffer || !output.buffer)
+        AF_ERROR("Could not allocate Metal bilateral buffers", AF_ERR_NO_MEM);
+
+    constexpr NS::UInteger tileX = 16;
+    constexpr NS::UInteger tileY = 8;
+    const float space = std::clamp(spatialSigma, 0.0f, 11.5f);
+    const size_t radius = static_cast<size_t>(
+        std::max(static_cast<int>(space * 1.5f), 1));
+    const size_t sharedWidth = static_cast<size_t>(tileX) + 2 * radius;
+    const size_t sharedHeight = static_cast<size_t>(tileY) + 2 * radius;
+    const size_t maxSize = std::numeric_limits<size_t>::max();
+    const size_t windowSize = 2 * radius + 1;
+    if (sharedWidth > maxSize / sharedHeight ||
+        windowSize > maxSize / windowSize) {
+        AF_ERROR("Metal bilateral tile size overflow", AF_ERR_SIZE);
+    }
+    const size_t tileElements = sharedWidth * sharedHeight;
+    const size_t weightElements = windowSize * windowSize;
+    constexpr size_t maxThreadgroupMemoryBytes = 16 * 1024;
+    if (tileElements > maxSize / sizeof(float) ||
+        weightElements > maxSize / sizeof(float) ||
+        tileElements > maxSize - weightElements ||
+        tileElements + weightElements >
+            maxSize / sizeof(float)) {
+        AF_ERROR("Metal bilateral tile size overflow", AF_ERR_SIZE);
+    }
+    const size_t sharedBytes =
+        (tileElements + weightElements) * sizeof(float);
+    if (sharedBytes > maxThreadgroupMemoryBytes) {
+        AF_ERROR("Metal bilateral threadgroup storage exceeds its limit",
+                 AF_ERR_SIZE);
+    }
+    const size_t groupsX =
+        (static_cast<size_t>(outputDims[0]) + tileX - 1) / tileX;
+    const size_t groupsY =
+        (static_cast<size_t>(outputDims[1]) + tileY - 1) / tileY;
+    const size_t groupsZ = static_cast<size_t>(outputDims[2]) *
+                           static_cast<size_t>(outputDims[3]);
+
+    auto commandBuffer = NS::RetainPtr(metalCommandQueue()->commandBuffer());
+    auto encoder = commandBuffer
+                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
+                       : nullptr;
+    if (!commandBuffer || !encoder)
+        AF_ERROR("Could not create a Metal bilateral command encoder",
+                 AF_ERR_RUNTIME);
+    auto* pipeline = metalPipeline(functionName);
+    encoder->setComputePipelineState(pipeline);
+    encoder->setBuffer(input.buffer, input.offset, 0);
+    encoder->setBuffer(output.buffer, output.offset, 1);
+    encoder->setBytes(&params, sizeof(params), 2);
+    encoder->setThreadgroupMemoryLength(sharedBytes, 0);
+    encoder->dispatchThreadgroups(MTL::Size(groupsX, groupsY, groupsZ),
+                                  MTL::Size(tileX, tileY, 1));
+    encoder->endEncoding();
+    submitCommandBuffer(commandBuffer.get());
+    if (commandBuffer->status() == MTL::CommandBufferStatusError) {
+        const std::string message = metalErrorDescription(
+            commandBuffer->error(), "Metal bilateral dispatch failed");
+        AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
+    }
 }
 
 bool supportsMetalMeanshift(const af_dtype type) noexcept {
@@ -396,141 +696,6 @@ void launchMetalLuFactor(BufferParam input, size_t inputBytes,
     }
 }
 
-bool supportsMetalQR(const af_dtype type) noexcept {
-    return qrFunctionName(type) != nullptr;
-}
-
-void launchMetalQRFactor(BufferParam input, size_t inputBytes,
-                         const af::dim4& dims, const af::dim4& strides,
-                         BufferParam tau, size_t tauBytes,
-                         const af_dtype type) {
-    UNUSED(inputBytes);
-    UNUSED(tauBytes);
-    if (!input.buffer || !tau.buffer) {
-        AF_ERROR("Could not allocate Metal QR buffers", AF_ERR_NO_MEM);
-    }
-    if (dims[2] != 1 || dims[3] != 1) {
-        AF_ERROR("Metal QR currently supports one matrix at a time",
-                 AF_ERR_NOT_SUPPORTED);
-    }
-    const char* functionName = qrFunctionName(type);
-    if (!functionName) {
-        AF_ERROR("Input type is not supported by the Metal QR kernel",
-                 AF_ERR_NOT_SUPPORTED);
-    }
-
-    auto commandBuffer = NS::RetainPtr(metalCommandQueue()->commandBuffer());
-    auto encoder = commandBuffer
-                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
-                       : nullptr;
-    if (!commandBuffer || !encoder) {
-        AF_ERROR("Could not create a Metal QR command encoder", AF_ERR_RUNTIME);
-    }
-
-    const std::string base(functionName);
-    auto* factorPipeline = metalPipeline((base + "_factor").c_str());
-    auto* applyPipeline  = metalPipeline((base + "_apply").c_str());
-    encoder->setBuffer(input.buffer, input.offset, 0);
-    encoder->setBuffer(tau.buffer, tau.offset, 1);
-
-    const uint64_t rows = static_cast<uint64_t>(dims[0]);
-    const uint64_t columns = static_cast<uint64_t>(dims[1]);
-    const uint64_t steps = std::min(rows, columns);
-    const NS::UInteger width = std::min<NS::UInteger>(
-        64, applyPipeline->maxTotalThreadsPerThreadgroup());
-    for (uint64_t step = 0; step < steps; ++step) {
-        QRFactorParams params{};
-        params.rows    = rows;
-        params.columns = columns;
-        params.stride0 = static_cast<uint64_t>(strides[0]);
-        params.stride1 = static_cast<uint64_t>(strides[1]);
-        params.step    = static_cast<uint32_t>(step);
-        encoder->setBytes(&params, sizeof(params), 2);
-
-        encoder->setComputePipelineState(factorPipeline);
-        encoder->dispatchThreads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
-        encoder->memoryBarrier(MTL::BarrierScopeBuffers);
-
-        encoder->setComputePipelineState(applyPipeline);
-        encoder->dispatchThreads(MTL::Size(columns, 1, 1),
-                                 MTL::Size(width, 1, 1));
-        encoder->memoryBarrier(MTL::BarrierScopeBuffers);
-    }
-    encoder->endEncoding();
-    submitCommandBuffer(commandBuffer.get());
-    if (commandBuffer->status() == MTL::CommandBufferStatusError) {
-        const std::string message = metalErrorDescription(
-            commandBuffer->error(), "Metal QR factorization failed");
-        AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
-    }
-}
-
-void launchMetalQRGenerate(BufferParam output, size_t outputBytes,
-                           const af::dim4& outputDims,
-                           const af::dim4& outputStrides, BufferParam packed,
-                           size_t packedBytes, const af::dim4& packedDims,
-                           const af::dim4& packedStrides, BufferParam tau,
-                           size_t tauBytes, const af_dtype type) {
-    UNUSED(outputBytes);
-    UNUSED(packedBytes);
-    UNUSED(tauBytes);
-    if (!output.buffer || !packed.buffer || !tau.buffer) {
-        AF_ERROR("Could not allocate Metal QR buffers", AF_ERR_NO_MEM);
-    }
-    if (outputDims[2] != 1 || outputDims[3] != 1 || packedDims[2] != 1 ||
-        packedDims[3] != 1) {
-        AF_ERROR("Metal QR currently supports one matrix at a time",
-                 AF_ERR_NOT_SUPPORTED);
-    }
-    const char* functionName = qrFunctionName(type);
-    if (!functionName) {
-        AF_ERROR("Input type is not supported by the Metal QR kernel",
-                 AF_ERR_NOT_SUPPORTED);
-    }
-
-    auto commandBuffer = NS::RetainPtr(metalCommandQueue()->commandBuffer());
-    auto encoder = commandBuffer
-                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
-                       : nullptr;
-    if (!commandBuffer || !encoder) {
-        AF_ERROR("Could not create a Metal QR command encoder", AF_ERR_RUNTIME);
-    }
-
-    const std::string pipelineName = std::string(functionName) + "_generate";
-    auto* pipeline = metalPipeline(pipelineName.c_str());
-    encoder->setBuffer(output.buffer, output.offset, 0);
-    encoder->setBuffer(packed.buffer, packed.offset, 1);
-    encoder->setBuffer(tau.buffer, tau.offset, 2);
-
-    const uint64_t rows = static_cast<uint64_t>(outputDims[0]);
-    const uint64_t steps = std::min<uint64_t>(
-        rows, static_cast<uint64_t>(packedDims[1]));
-    const NS::UInteger width = std::min<NS::UInteger>(
-        64, pipeline->maxTotalThreadsPerThreadgroup());
-    for (uint64_t step = steps; step-- > 0;) {
-        QRGenerateParams params{};
-        params.rows          = rows;
-        params.columns       = steps;
-        params.outputStride0 = static_cast<uint64_t>(outputStrides[0]);
-        params.outputStride1 = static_cast<uint64_t>(outputStrides[1]);
-        params.packedStride0 = static_cast<uint64_t>(packedStrides[0]);
-        params.packedStride1 = static_cast<uint64_t>(packedStrides[1]);
-        params.step           = static_cast<uint32_t>(step);
-        encoder->setBytes(&params, sizeof(params), 3);
-        encoder->setComputePipelineState(pipeline);
-        encoder->dispatchThreads(MTL::Size(rows, 1, 1),
-                                 MTL::Size(width, 1, 1));
-        encoder->memoryBarrier(MTL::BarrierScopeBuffers);
-    }
-    encoder->endEncoding();
-    submitCommandBuffer(commandBuffer.get());
-    if (commandBuffer->status() == MTL::CommandBufferStatusError) {
-        const std::string message = metalErrorDescription(
-            commandBuffer->error(), "Metal Q generation failed");
-        AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
-    }
-}
-
 void launchMetalLuPart(BufferParam o, size_t ob, const af::dim4& od,
                        const af::dim4& os, BufferParam i, size_t ib,
                        const af::dim4& id, const af::dim4& is, bool lower,
@@ -554,13 +719,19 @@ void launchMetalConvertPivot(BufferParam o, size_t ob, const af::dim4& od,
                          "convert_pivot", "pivot conversion");
 }
 
-void launchMetalFloodFill(
-    BufferParam output, const size_t outputBytes, const af::dim4& imageDims,
-    const af::dim4& imageStrides, BufferParam image, const size_t imageBytes,
-    BufferParam seedX, const size_t seedXBytes, const af::dim4& seedDims,
-    const af::dim4& seedXStrides, BufferParam seedY, const size_t seedYBytes,
-    const af::dim4& seedYStrides, const void* newValue, const void* lower,
-    const void* upper, const size_t valueBytes, const af_dtype type) {
+void launchMetalFloodFillStateInit(BufferParam state, const size_t stateBytes,
+                                   const size_t stateElements) {
+    const uint64_t count = static_cast<uint64_t>(stateElements);
+    launchOutputKernel(state, stateBytes, stateElements, &count, sizeof(count),
+                       "flood_fill_state_init", "flood fill state init");
+}
+
+void launchMetalFloodFillSeedState(
+    BufferParam state, const size_t stateBytes, BufferParam seedX,
+    const size_t seedXBytes, BufferParam seedY, const size_t seedYBytes,
+    const af::dim4& imageDims, const af::dim4& imageStrides,
+    const af::dim4& seedDims, const af::dim4& seedXStrides,
+    const af::dim4& seedYStrides) {
     FloodFillParams params{};
     for (int i = 0; i < 4; ++i) {
         params.imageDims[i]    = static_cast<uint64_t>(imageDims[i]);
@@ -569,10 +740,76 @@ void launchMetalFloodFill(
         params.seedXStrides[i] = static_cast<uint64_t>(seedXStrides[i]);
         params.seedYStrides[i] = static_cast<uint64_t>(seedYStrides[i]);
     }
-    launchFloodFillKernel(output, outputBytes, image, imageBytes, seedX,
-                          seedXBytes, seedY, seedYBytes, &params,
-                          sizeof(params), newValue, lower, upper, valueBytes,
-                          floodFillFunctionName(type));
+    const size_t seedCount = static_cast<size_t>(seedDims.elements());
+    launchTwoInputKernel(state, stateBytes, seedX, seedXBytes, seedY,
+                         seedYBytes, &params, sizeof(params), seedCount,
+                         "flood_fill_seed_state", "flood fill seed init");
+}
+
+void launchMetalFloodFillStep(
+    BufferParam state, const size_t stateBytes, BufferParam image,
+    const size_t imageBytes, BufferParam changed, const size_t changedBytes,
+    const af::dim4& imageDims, const af::dim4& imageStrides,
+    const void* lower, const void* upper, const size_t valueBytes,
+    const af_dtype type) {
+    const char* functionName = floodFillStepKernelName(type);
+    if (!functionName)
+        AF_ERROR("Flood fill type is not supported by Metal",
+                 AF_ERR_NOT_SUPPORTED);
+    const size_t total = static_cast<size_t>(imageDims[0]) *
+                         static_cast<size_t>(imageDims[1]);
+    if (stateBytes == 0 || changedBytes == 0 || total == 0) return;
+    UNUSED(imageBytes);
+    if (!state.buffer || !image.buffer || !changed.buffer)
+        AF_ERROR("Could not allocate Metal buffers", AF_ERR_NO_MEM);
+
+    FloodFillParams params{};
+    for (int i = 0; i < 4; ++i) {
+        params.imageDims[i]    = static_cast<uint64_t>(imageDims[i]);
+        params.imageStrides[i] = static_cast<uint64_t>(imageStrides[i]);
+    }
+
+    auto commandBuffer =
+        NS::RetainPtr(metalCommandQueue()->commandBuffer());
+    auto encoder = commandBuffer
+                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
+                       : nullptr;
+    if (!commandBuffer || !encoder)
+        AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
+    auto* pipeline = metalPipeline(functionName);
+    encoder->setComputePipelineState(pipeline);
+    encoder->setBuffer(image.buffer, image.offset, 0);
+    encoder->setBuffer(changed.buffer, changed.offset, 1);
+    encoder->setBuffer(state.buffer, state.offset, 2);
+    encoder->setBytes(&params, sizeof(params), 3);
+    encoder->setBytes(lower, valueBytes, 4);
+    encoder->setBytes(upper, valueBytes, 5);
+    const auto width =
+        std::min<NS::UInteger>(256, pipeline->maxTotalThreadsPerThreadgroup());
+    encoder->dispatchThreads(MTL::Size(total, 1, 1), MTL::Size(width, 1, 1));
+    encoder->endEncoding();
+    submitCommandBuffer(commandBuffer.get());
+    syncCommandQueue();
+    if (commandBuffer->status() == MTL::CommandBufferStatusError) {
+        const std::string message = metalErrorDescription(
+            commandBuffer->error(), "Metal flood fill step failed");
+        AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
+    }
+}
+
+void launchMetalFloodFillFinalize(
+    BufferParam output, const size_t outputBytes,
+    const af::dim4& outputDims, BufferParam state, const size_t stateBytes,
+    std::shared_ptr<MTL::Buffer> stateLifetime, const void* newValue,
+    const size_t valueBytes, const af_dtype type) {
+    const char* functionName = floodFillFinalizeKernelName(type);
+    if (!functionName)
+        AF_ERROR("Flood fill type is not supported by Metal",
+                 AF_ERR_NOT_SUPPORTED);
+    launchSingleInputKernel(output, outputBytes, outputDims, state, stateBytes,
+                            newValue, valueBytes, functionName,
+                            "flood fill finalize",
+                            std::move(stateLifetime));
 }
 
 void launchMetalCannyNonmax(
@@ -672,12 +909,23 @@ namespace {
 
 const char* regionsFunctionName(const af_dtype type) noexcept {
     switch (type) {
-        case f32: return "regions_float";
-        case s32: return "regions_int";
-        case u32: return "regions_uint";
-        case s16: return "regions_short";
-        case u16: return "regions_ushort";
+        case f32: return "regions_finalize_float";
+        case s32: return "regions_finalize_int";
+        case u32: return "regions_finalize_uint";
+        case s16: return "regions_finalize_short";
+        case u16: return "regions_finalize_ushort";
         default: return nullptr;
+    }
+}
+
+uint32_t regionsMaxLabel(const af_dtype type) noexcept {
+    switch (type) {
+        case f32: return 1u << 24u;
+        case s32: return static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
+        case u32: return std::numeric_limits<uint32_t>::max();
+        case s16: return static_cast<uint32_t>(std::numeric_limits<int16_t>::max());
+        case u16: return std::numeric_limits<uint16_t>::max();
+        default: return 0;
     }
 }
 
@@ -688,41 +936,184 @@ bool supportsMetalRegions(const af_dtype type) noexcept {
 }
 
 void launchMetalRegions(BufferParam output, const size_t outputBytes,
-                        const af::dim4& dims, const af::dim4& outputStrides,
-                        BufferParam input, const size_t inputBytes,
+                        const af::dim4& dims, BufferParam input,
                         const af::dim4& inputStrides,
                         const af_connectivity connectivity,
                         const af_dtype type) {
+    const size_t count = static_cast<size_t>(dims.elements());
+    if (count == 0) return;
+    if (count > std::numeric_limits<uint32_t>::max())
+        AF_ERROR("Metal connected components supports at most 2^32-1 pixels",
+                 AF_ERR_SIZE);
+    if (!output.buffer || !input.buffer)
+        AF_ERROR("Could not allocate Metal connected components buffers",
+                 AF_ERR_NO_MEM);
+
+    const char* finalizer = regionsFunctionName(type);
+    if (!finalizer)
+        AF_ERROR("Output type is not supported by Metal connected components",
+                 AF_ERR_NOT_SUPPORTED);
+
     RegionsParams params{};
-    for (int i = 0; i < 4; ++i) {
-        params.dims[i]          = static_cast<uint64_t>(dims[i]);
-        params.outputStrides[i] = static_cast<uint64_t>(outputStrides[i]);
-        params.inputStrides[i]  = static_cast<uint64_t>(inputStrides[i]);
-    }
+    params.width        = static_cast<uint64_t>(dims[0]);
+    params.height       = static_cast<uint64_t>(dims[1]);
+    params.inputStrideX = static_cast<uint64_t>(inputStrides[0]);
+    params.inputStrideY = static_cast<uint64_t>(inputStrides[1]);
     params.connectivity = static_cast<uint32_t>(connectivity);
-    launchSingleInputKernel(output, outputBytes, dims, input, inputBytes,
-                            &params, sizeof(params), regionsFunctionName(type),
-                            "connected components");
+
+    const size_t labelBytes = count * sizeof(uint32_t);
+    auto allocatePrivateBuffer = [](const size_t bytes) {
+        auto buffer = NS::TransferPtr(metalDevice()->newBuffer(
+            bytes, MTL::ResourceStorageModePrivate));
+        if (!buffer)
+            AF_ERROR("Could not allocate Metal connected components scratch",
+                     AF_ERR_NO_MEM);
+        return buffer;
+    };
+
+    auto parent = allocatePrivateBuffer(labelBytes);
+    auto roots  = allocatePrivateBuffer(labelBytes);
+    auto invalidCount = NS::TransferPtr(metalDevice()->newBuffer(
+        sizeof(uint32_t), MTL::ResourceStorageModeShared));
+    if (!invalidCount)
+        AF_ERROR("Could not allocate Metal connected components status buffer",
+                 AF_ERR_NO_MEM);
+
+    constexpr size_t scanWidth = 256;
+    using PrivateBuffer = decltype(allocatePrivateBuffer(size_t{}));
+    std::vector<PrivateBuffer> prefixes;
+    std::vector<PrivateBuffer> blockSums;
+    std::vector<size_t> levelCounts;
+    size_t levelCount = count;
+    while (true) {
+        const size_t groups = (levelCount + scanWidth - 1) / scanWidth;
+        prefixes.emplace_back(allocatePrivateBuffer(levelCount * sizeof(uint32_t)));
+        blockSums.emplace_back(allocatePrivateBuffer(groups * sizeof(uint32_t)));
+        levelCounts.push_back(levelCount);
+        if (groups == 1) break;
+        levelCount = groups;
+    }
+
+    auto* initPipeline = metalPipeline("regions_init_uint");
+    auto* unionPipeline = metalPipeline("regions_union_uint");
+    auto* rootsPipeline = metalPipeline("regions_roots_uint");
+    auto* scanPipeline = metalPipeline("regions_scan_uint");
+    auto* offsetsPipeline = metalPipeline("regions_add_offsets_uint");
+    auto* validatePipeline = metalPipeline("regions_validate_count_uint");
+    auto* finalizerPipeline = metalPipeline(finalizer);
+
+    auto commandBuffer =
+        NS::RetainPtr(metalCommandQueue()->commandBuffer());
+    auto encoder = commandBuffer
+                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
+                       : nullptr;
+    if (!commandBuffer || !encoder)
+        AF_ERROR("Could not create a Metal connected components encoder",
+                 AF_ERR_RUNTIME);
+
+    auto dispatch = [&](MTL::ComputePipelineState* pipeline,
+                        const size_t total) {
+        encoder->setComputePipelineState(pipeline);
+        const auto width = std::min<NS::UInteger>(
+            256, pipeline->maxTotalThreadsPerThreadgroup());
+        encoder->dispatchThreads(MTL::Size(total, 1, 1), MTL::Size(width, 1, 1));
+        encoder->memoryBarrier(MTL::BarrierScopeBuffers);
+    };
+
+    encoder->setBuffer(input.buffer, input.offset, 0);
+    encoder->setBuffer(parent.get(), 0, 1);
+    encoder->setBytes(&params, sizeof(params), 2);
+    dispatch(initPipeline, count);
+
+    encoder->setBuffer(input.buffer, input.offset, 0);
+    encoder->setBuffer(parent.get(), 0, 1);
+    encoder->setBytes(&params, sizeof(params), 2);
+    dispatch(unionPipeline, count);
+
+    RegionsCountParams countParams{static_cast<uint64_t>(count)};
+    encoder->setBuffer(parent.get(), 0, 0);
+    encoder->setBuffer(roots.get(), 0, 1);
+    encoder->setBytes(&countParams, sizeof(countParams), 2);
+    dispatch(rootsPipeline, count);
+
+    for (size_t level = 0; level < levelCounts.size(); ++level) {
+        const size_t groups =
+            (levelCounts[level] + scanWidth - 1) / scanWidth;
+        RegionsScanParams scanParams{
+            static_cast<uint64_t>(levelCounts[level]), level == 0 ? 1u : 0u};
+        encoder->setBuffer(level == 0 ? roots.get() : blockSums[level - 1].get(),
+                           0, 0);
+        encoder->setBuffer(prefixes[level].get(), 0, 1);
+        encoder->setBuffer(blockSums[level].get(), 0, 2);
+        encoder->setBytes(&scanParams, sizeof(scanParams), 3);
+        encoder->setComputePipelineState(scanPipeline);
+        encoder->dispatchThreadgroups(MTL::Size(groups, 1, 1),
+                                      MTL::Size(scanWidth, 1, 1));
+        encoder->memoryBarrier(MTL::BarrierScopeBuffers);
+    }
+
+    for (size_t level = levelCounts.size(); level-- > 1;) {
+        const size_t target = level - 1;
+        RegionsCountParams targetParams{
+            static_cast<uint64_t>(levelCounts[target])};
+        encoder->setBuffer(prefixes[target].get(), 0, 0);
+        encoder->setBuffer(prefixes[level].get(), 0, 1);
+        encoder->setBytes(&targetParams, sizeof(targetParams), 2);
+        dispatch(offsetsPipeline, levelCounts[target]);
+    }
+
+    RegionsValidationParams validationParams{regionsMaxLabel(type)};
+    encoder->setBuffer(blockSums.back().get(), 0, 0);
+    encoder->setBuffer(invalidCount.get(), 0, 1);
+    encoder->setBytes(&validationParams, sizeof(validationParams), 2);
+    dispatch(validatePipeline, 1);
+
+    encoder->setBuffer(roots.get(), 0, 0);
+    encoder->setBuffer(prefixes[0].get(), 0, 1);
+    encoder->setBuffer(output.buffer, output.offset, 2);
+    encoder->setBytes(&countParams, sizeof(countParams), 3);
+    dispatch(finalizerPipeline, count);
+
+    UNUSED(outputBytes);
+    encoder->endEncoding();
+    submitCommandBuffer(commandBuffer.get());
+    syncCommandQueue();
+    if (commandBuffer->status() == MTL::CommandBufferStatusError) {
+        const std::string message = metalErrorDescription(
+            commandBuffer->error(), "Metal connected components failed");
+        AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
+    }
+    if (*static_cast<const uint32_t*>(invalidCount->contents()) != 0)
+        AF_ERROR("Metal connected component count exceeds output type range",
+                 AF_ERR_SIZE);
 }
 
-void launchMetalAnisotropicDiffusion(BufferParam inout, const size_t bytes,
-                                     const af::dim4& dims,
-                                     const af::dim4& strides, const float dt,
-                                     const float mct,
+void launchMetalAnisotropicDiffusion(BufferParam output,
+                                     const size_t outputBytes,
+                                     const af::dim4& outputDims,
+                                     const af::dim4& outputStrides,
+                                     BufferParam input,
+                                     const size_t inputBytes,
+                                     const af::dim4& inputStrides,
+                                     std::shared_ptr<MTL::Buffer> inputLifetime,
+                                     const float dt, const float mct,
                                      const af_flux_function flux,
                                      const bool curvature) {
     DiffusionParams params{};
     for (int i = 0; i < 4; ++i) {
-        params.dims[i]    = static_cast<uint64_t>(dims[i]);
-        params.strides[i] = static_cast<uint64_t>(strides[i]);
+        params.dims[i]           = static_cast<uint64_t>(outputDims[i]);
+        params.inputStrides[i]   = static_cast<uint64_t>(inputStrides[i]);
+        params.outputStrides[i]  = static_cast<uint64_t>(outputStrides[i]);
     }
     params.dt        = dt;
     params.mct       = mct;
     params.flux      = static_cast<uint32_t>(flux);
     params.curvature = curvature;
-    launchSingleInputKernel(inout, bytes, dims, inout, bytes, &params,
-                            sizeof(params), "anisotropic_diffusion_float",
-                            "anisotropic diffusion");
+    launchSingleInputKernel(output, outputBytes, outputDims, input, inputBytes,
+                            &params, sizeof(params),
+                            "anisotropic_diffusion_float",
+                            "anisotropic diffusion",
+                            std::move(inputLifetime));
 }
 
 }  // namespace kernel

@@ -13,6 +13,7 @@
 #include <af/dim4.hpp>
 
 #include <string>
+#include <memory>
 
 namespace NS {
 class Error;
@@ -48,7 +49,8 @@ void launchSingleInputKernel(BufferParam output, size_t outputBytes,
                              const af::dim4& outputDims, BufferParam input,
                              size_t inputBytes, const void* params,
                              size_t paramsBytes, const char* functionName,
-                             const char* operationName);
+                             const char* operationName,
+                             std::shared_ptr<MTL::Buffer> inputLifetime = {});
 
 void launchTwoInputKernel(BufferParam output, size_t outputBytes,
                           BufferParam first, size_t firstBytes,
@@ -80,13 +82,6 @@ void launchFourInputThreeOutputKernel(
     size_t thirdInputBytes, BufferParam fourthInput, size_t fourthInputBytes,
     const void* params, size_t paramsBytes, size_t dispatchTotal,
     const char* functionName, const char* operationName);
-
-void launchFloodFillKernel(
-    BufferParam output, size_t outputBytes, BufferParam image,
-    size_t imageBytes, BufferParam seedX, size_t seedXBytes, BufferParam seedY,
-    size_t seedYBytes, const void* params, size_t paramsBytes,
-    const void* newValue, const void* lower, const void* upper,
-    size_t valueBytes, const char* functionName);
 
 }  // namespace kernel
 }  // namespace metal

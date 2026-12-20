@@ -62,6 +62,18 @@ namespace metal {
 
 namespace {
 
+// Zero-copy imports may be accessed by host-side operations as well as
+// GPU kernels. Private buffers cannot supply a host pointer.
+void checkImportedBuffer(MTL::Buffer *buffer) {
+    if (!buffer || buffer->device() != &getDevice()) {
+        AF_ERROR("Expected a Metal buffer on the active device", AF_ERR_ARG);
+    }
+    if (buffer->storageMode() != MTL::StorageModeShared) {
+        AF_ERROR("Metal array imports require shared storage",
+                 AF_ERR_NOT_SUPPORTED);
+    }
+}
+
 template<typename T>
 void verifyTypeSupport() {}
 
@@ -134,6 +146,7 @@ Array<T>::Array(const dim4 &dims, T *const in_data, bool is_device,
         "Array<T>::info must be the first member variable of Array<T>");
     if (is_device && !copy_device) {
         auto *buffer = reinterpret_cast<MTL::Buffer *>(in_data);
+        checkImportedBuffer(buffer);
         retainBuffer(buffer);
         data = shared_ptr<MTL::Buffer>(
             buffer, [](MTL::Buffer *value) {
@@ -187,6 +200,7 @@ Array<T>::Array(const dim4 &dims, const dim4 &strides, dim_t offset_,
     , owner(true) {
     if (is_device) {
         auto *buffer = reinterpret_cast<MTL::Buffer *>(in_data);
+        checkImportedBuffer(buffer);
         retainBuffer(buffer);
         data = shared_ptr<MTL::Buffer>(
             buffer, [](MTL::Buffer *value) {
@@ -213,6 +227,8 @@ void checkAndMigrate(Array<T> &arr) {
 
     MTL::Buffer *staging = nullptr;
     try {
+        // An imported owner can itself have a non-contiguous layout.
+        if (!arr.isLinear()) arr = copyArray<T>(arr);
         MTL::Buffer *source = arr.device();
         const size_t bytes =
             static_cast<size_t>(arr.elements()) * sizeof(T);
@@ -230,13 +246,16 @@ void checkAndMigrate(Array<T> &arr) {
                 AF_ERROR("Could not stage a Metal array for migration",
                          AF_ERR_RUNTIME);
             }
-            getQueue().sync();
             sourceContents = staging->contents();
         }
+        // Shared memory still requires completion of pending GPU writes.
+        getQueue().sync();
 
         setDevice(destinationDevice);
         auto migrated = memAlloc<T>(arr.elements());
         if (bytes) {
+            // The allocator can return a buffer still in use on this queue.
+            getQueue().sync();
             void *destinationContents = migrated->contents();
             if (!destinationContents || !sourceContents) {
                 if (staging) {

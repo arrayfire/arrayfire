@@ -20,13 +20,13 @@ kernel void NAME(const device TYPE* input [[buffer(0)]],                    \
     const ulong total = params.dims[0] * params.dims[1] *                   \
                         params.dims[2] * params.dims[3];                     \
     if (gid >= total) return;                                                \
-    ulong position = gid;                                                    \
-    const ulong x = position % params.dims[0];                               \
-    position /= params.dims[0];                                              \
-    const ulong y = position % params.dims[1];                               \
-    position /= params.dims[1];                                              \
-    const ulong z = position % params.dims[2];                               \
-    const ulong w = position / params.dims[2];                               \
+    uint position = gid;                                                    \
+    const ulong x = position % uint(params.dims[0]);                        \
+    position /= uint(params.dims[0]);                                       \
+    const ulong y = position % uint(params.dims[1]);                        \
+    position /= uint(params.dims[1]);                                       \
+    const ulong z = position % uint(params.dims[2]);                        \
+    const ulong w = position / uint(params.dims[2]);                        \
     const ulong inputOffset = x + y * params.inputStrides[1] +               \
         z * params.inputStrides[2] + w * params.inputStrides[3];             \
     const ulong output0Offset = x + y * params.gradient0Strides[1] +         \

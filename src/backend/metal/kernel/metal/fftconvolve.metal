@@ -105,12 +105,14 @@ kernel void NAME(const device TYPE* input [[buffer(0)]],                     \
         d2 < p.inputDims[2] && d3 < p.inputDims[3]) {                          \
         const ulong inputIndex = d3 * p.inputStrides[3] +                     \
                                   d2 * p.inputStrides[2] +                     \
-                                  d1 * p.inputStrides[1] + d0;                 \
+                                  d1 * p.inputStrides[1] +                     \
+                                  d0 * p.inputStrides[0];                      \
         output[outIndex] = float(input[inputIndex]);                           \
         output[outIndex + 1] = (d0 + 1 == inputHalf &&                        \
                                 (p.inputDims[0] & 1) != 0)                      \
                                    ? 0.0f                                      \
-                                   : float(input[inputIndex + inputHalf]);     \
+                                   : float(input[inputIndex +            \
+                                                 inputHalf * p.inputStrides[0]]); \
     } else {                                                                   \
         output[outIndex] = 0.0f;                                               \
         output[outIndex + 1] = 0.0f;                                           \
@@ -138,7 +140,8 @@ kernel void NAME(const device TYPE* input [[buffer(0)]],                     \
         d2 < p.inputDims[2] && d3 < p.inputDims[3]) {                          \
         const ulong inputIndex = d3 * p.inputStrides[3] +                     \
                                   d2 * p.inputStrides[2] +                     \
-                                  d1 * p.inputStrides[1] + d0;                 \
+                                  d1 * p.inputStrides[1] +                     \
+                                  d0 * p.inputStrides[0];                      \
         output[outIndex] = float(input[inputIndex]);                           \
     } else {                                                                   \
         output[outIndex] = 0.0f;                                               \

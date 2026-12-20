@@ -56,7 +56,8 @@ kernel void NAME(const device TYPE* rhs [[buffer(0)]],                       \
         rhsIndex += sourceCoordinate * p.rhsStrides[dimension];              \
         long destinationCoordinate;                                          \
         if (p.isSequence[dimension] != 0) {                                  \
-            destinationCoordinate = sourceCoordinate + p.offsets[dimension]; \
+            destinationCoordinate = p.offsets[dimension] +                   \
+                sourceCoordinate * p.indexStrides[dimension];                 \
         } else {                                                             \
             const long indexAddress = p.indexOffsets[dimension] +            \
                                       sourceCoordinate *                     \

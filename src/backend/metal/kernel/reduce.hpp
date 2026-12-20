@@ -11,6 +11,7 @@
 
 #include <Param.hpp>
 #include <af/traits.hpp>
+#include <optypes.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -29,13 +30,13 @@ void launchMetalReduce(
     uint32_t operation, bool reduceAll, bool changeNan, double nanValue,
     af_dtype inputType, af_dtype outputType);
 void launchMetalReduceByKeyCompact(
-    BufferParam outputKeys, size_t outputBytes, BufferParam count,
-    BufferParam inputKeys, size_t inputBytes, const af::dim4& keyDims,
+    BufferParam outputKeys, BufferParam offsets, BufferParam inputKeys,
+    const af::dim4& keyDims,
     const af::dim4& keyStrides, af_dtype keyType);
 void launchMetalReduceByKey(
     BufferParam output, size_t outputBytes, const af::dim4& outputDims,
-    const af::dim4& outputStrides, BufferParam keys, size_t keyBytes,
-    const af::dim4& keyStrides, BufferParam input, size_t inputBytes,
+    const af::dim4& outputStrides, BufferParam offsets,
+    BufferParam input, size_t inputBytes,
     const af::dim4& inputDims, const af::dim4& inputStrides, int dimension,
     uint32_t operation, int nReduced, bool changeNan, double nanValue,
     af_dtype keyType, af_dtype inputType, af_dtype outputType);
@@ -75,25 +76,24 @@ void reduceMetal(Param<To> output, CParam<Ti> input, const int dimension,
 }
 
 template<typename Tk>
-void reduceByKeyCompactMetal(Param<Tk> outputKeys, Param<int> count,
+void reduceByKeyCompactMetal(Param<Tk> outputKeys,
+                             Param<uint> offsets,
                              CParam<Tk> inputKeys) {
     launchMetalReduceByKeyCompact(
-        outputKeys.bufferParam(),
-        static_cast<size_t>(outputKeys.dims().elements()) * sizeof(Tk),
-        count.bufferParam(), inputKeys.bufferParam(), sizeof(Tk),
+        outputKeys.bufferParam(), offsets.bufferParam(), inputKeys.bufferParam(),
         inputKeys.dims(), inputKeys.strides(),
         static_cast<af_dtype>(af::dtype_traits<Tk>::af_type));
 }
 
 template<af_op_t op, typename Ti, typename Tk, typename To>
-void reduceByKeyMetal(Param<To> output, CParam<Tk> keys, CParam<Ti> input,
+void reduceByKeyMetal(Param<To> output, CParam<uint> offsets, CParam<Ti> input,
                       const int dimension, const int nReduced,
                       const bool changeNan, const double nanValue) {
     launchMetalReduceByKey(
         output.bufferParam(),
         static_cast<size_t>(output.dims().elements()) * sizeof(To),
-        output.dims(), output.strides(), keys.bufferParam(), sizeof(Tk),
-        keys.strides(), input.bufferParam(), sizeof(Ti), input.dims(),
+        output.dims(), output.strides(), offsets.bufferParam(),
+        input.bufferParam(), sizeof(Ti), input.dims(),
         input.strides(), dimension, reduceOperation<op>(), nReduced, changeNan,
         nanValue, static_cast<af_dtype>(af::dtype_traits<Tk>::af_type),
         static_cast<af_dtype>(af::dtype_traits<Ti>::af_type),

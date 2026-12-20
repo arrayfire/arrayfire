@@ -1,5 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
+// Preserve rounding at expression boundaries when a JIT tree is split.
+#pragma clang fp contract(off)
 
 template<typename T> inline T af_jit_add(T lhs, T rhs) { return lhs + rhs; }
 template<typename T> inline T af_jit_sub(T lhs, T rhs) { return lhs - rhs; }

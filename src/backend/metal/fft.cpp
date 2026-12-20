@@ -24,7 +24,18 @@ using af::dim4;
 namespace arrayfire {
 namespace metal {
 
-void setFFTPlanCacheSize(size_t numPlans) { UNUSED(numPlans); }
+template<typename T>
+static Array<T> fftInput(const Array<T> &in) {
+    // The graph consumes a dense buffer starting at offset zero.
+    if (!in.isLinear() || in.getOffset() != 0) return copyArray<T>(in);
+    // Evaluate before sharing the handle. device() would detach shared data.
+    in.eval();
+    return in;
+}
+
+void setFFTPlanCacheSize(size_t numPlans) {
+    setMetalFFTPlanCacheSize(numPlans);
+}
 
 template<typename T>
 void fft_inplace(Array<T> &in, const int rank, const bool direction) {
@@ -32,12 +43,9 @@ void fft_inplace(Array<T> &in, const int rank, const bool direction) {
         AF_ERROR("Metal FFT supports only single-precision complex values",
                  AF_ERR_NOT_SUPPORTED);
     } else {
-        // MPSGraph does not permit an input and output tensor to alias. Keep
-        // the public in-place API while using a temporary device buffer.
-        Array<cfloat> input = copyArray<cfloat>(in);
+        // MPSGraph requires distinct input and output buffers.
+        Array<cfloat> input = fftInput(in);
         Array<cfloat> output = createEmptyArray<cfloat>(in.dims());
-        input.device();
-        output.device();
         fftComplexFloat(output.getBuffer(), input.getBuffer(), in.dims(), rank,
                         !direction);
         copyArray(in, output);
@@ -54,9 +62,7 @@ Array<Tc> fft_r2c(const Array<Tr> &in, const int rank) {
         dim4 odims = in.dims();
         odims[0] = odims[0] / 2 + 1;
         Array<Tc> out = createEmptyArray<Tc>(odims);
-        Array<float> input = copyArray<float>(in);
-        input.device();
-        out.device();
+        Array<float> input = fftInput(in);
         fftRealToComplexFloat(out.getBuffer(), input.getBuffer(), in.dims(),
                               rank);
         return out;
@@ -71,9 +77,7 @@ Array<Tr> fft_c2r(const Array<Tc> &in, const dim4 &odims, const int rank) {
                  AF_ERR_NOT_SUPPORTED);
     } else {
         Array<Tr> out = createEmptyArray<Tr>(odims);
-        Array<cfloat> input = copyArray<cfloat>(in);
-        input.device();
-        out.device();
+        Array<cfloat> input = fftInput(in);
         fftComplexToRealFloat(out.getBuffer(), input.getBuffer(), odims, rank);
         return out;
     }

@@ -75,7 +75,6 @@ set(metal_kernel_src
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/join.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/lookup.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/lu.metal
-  ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/solve.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/match_template.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/moments.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/morph.metal
@@ -84,12 +83,10 @@ set(metal_kernel_src
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/medfilt.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/nearest_neighbour.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/orb.metal
-  ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/qr.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/pad_borders.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/diagonal.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/diff.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/dot.metal
-  ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/cholesky.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/flood_fill.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/fast.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/fftconvolve.metal
@@ -99,14 +96,11 @@ set(metal_kernel_src
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/histogram.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/harris.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/sobel.metal
-  ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/sort_helper.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/sort.metal
-  ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/sort_by_key.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/sparse.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/sparse_blas.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/sparse_arith.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/susan.metal
-  ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/svd.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/transpose.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/transform.metal
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel/metal/unwrap.metal
@@ -443,7 +437,6 @@ target_sources(afmetal
     jit/ShiftNode.hpp
     jit/kernel_generators.hpp
     kernel/KParam.hpp
-    kernel/cholesky.hpp
     kernel/dispatch_common.hpp
     kernel/metal_runtime.hpp
   )
@@ -459,7 +452,6 @@ target_sources(afmetal
     kernel/canny.hpp
     kernel/convolve.hpp
     kernel/copy.hpp
-    kernel/cholesky.hpp
     kernel/diagonal.hpp
     kernel/diff.hpp
     kernel/dot.hpp
@@ -488,10 +480,10 @@ target_sources(afmetal
     kernel/orb.hpp
     kernel/pad_array_borders.hpp
     kernel/random_engine.hpp
-    kernel/random_engine_mersenne.hpp
     kernel/random_engine_philox.hpp
     kernel/random_engine_threefry.hpp
     kernel/range.hpp
+    kernel/compact.hpp
     kernel/reduce.hpp
     kernel/regions.hpp
     kernel/reorder.hpp
@@ -505,7 +497,6 @@ target_sources(afmetal
     kernel/sobel.hpp
     kernel/sort.hpp
     kernel/sort_by_key.hpp
-    kernel/sort_helper.hpp
     kernel/sparse.hpp
     kernel/sparse_blas.hpp
     kernel/sparse_arith.hpp

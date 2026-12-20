@@ -38,6 +38,68 @@ inline T medfiltValue(const device T* input, constant MedfiltParams& p,
 }
 
 template<typename T>
+inline T medfiltSelect(thread T* values, const uint count, const uint rank) {
+    uint lo = 0;
+    uint hi = count;
+    while (hi - lo > 1) {
+        const T a = values[lo];
+        const T b = values[lo + (hi - lo) / 2];
+        const T c = values[hi - 1];
+        const T pivot = a < b ? (b < c ? b : (a < c ? c : a))
+                              : (a < c ? a : (b < c ? c : b));
+        uint less = lo;
+        uint scan = lo;
+        uint greater = hi;
+        while (scan < greater) {
+            const T value = values[scan];
+            if (value < pivot) {
+                values[scan++] = values[less];
+                values[less++] = value;
+            } else if (pivot < value) {
+                const T tail = values[--greater];
+                values[greater] = value;
+                values[scan] = tail;
+            } else {
+                ++scan;
+            }
+        }
+        if (rank < less) {
+            hi = less;
+        } else if (rank >= greater) {
+            lo = greater;
+        } else {
+            return pivot;
+        }
+    }
+    return values[lo];
+}
+
+template<typename T>
+inline bool medfiltSmall(const device T* input, constant MedfiltParams& p,
+                         const long x, const long y, const ulong z,
+                         const ulong w, const uint height, const uint count,
+                         thread T& result) {
+    // Keep storage bounded. Larger windows and NaNs use the general path.
+    thread T values[225];
+    uint n = 0;
+    for (uint j = 0; j < height; ++j) {
+        for (uint i = 0; i < p.windowLength; ++i) {
+            const T value = medfiltValue(input, p, x, y, z, w, i, j, height);
+            if (value != value) return false;
+            values[n++] = value;
+        }
+    }
+    const T upper = medfiltSelect(values, count, count / 2);
+    if (count & 1u) {
+        result = upper;
+    } else {
+        const T lower = medfiltSelect(values, count, (count - 1) / 2);
+        result = T((lower + upper) / T(2));
+    }
+    return true;
+}
+
+template<typename T>
 inline void medfiltImpl(const device T* input, device T* output,
                         constant MedfiltParams& p, const uint gid) {
     const ulong total = p.dims[0] * p.dims[1] * p.dims[2] * p.dims[3];
@@ -55,6 +117,16 @@ inline void medfiltImpl(const device T* input, device T* output,
     const uint count = p.windowLength * height;
     const uint lowerRank = (count - 1) / 2;
     const uint upperRank = count / 2;
+
+    T smallResult;
+    if (count > 0 && count <= 225 &&
+        medfiltSmall(input, p, x, y, z, w, height, count, smallResult)) {
+        const ulong offset = ulong(x) * p.outputStrides[0] +
+                             ulong(y) * p.outputStrides[1] +
+                             z * p.outputStrides[2] + w * p.outputStrides[3];
+        output[offset] = smallResult;
+        return;
+    }
 
     T lower = T(0);
     T upper = T(0);

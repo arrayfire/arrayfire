@@ -42,7 +42,7 @@ void launchMetalCooToCsr(BufferParam outputValues, size_t outputValuesBytes,
                          BufferParam inputValues, size_t inputValuesBytes,
                          BufferParam inputRows, size_t inputRowsBytes,
                          BufferParam inputColumns, size_t inputColumnsBytes,
-                         BufferParam cursor, size_t cursorBytes, size_t rows,
+                         BufferParam permutation, size_t permutationBytes, size_t rows,
                          size_t nonzeros, af_dtype type);
 
 void launchMetalSparseToDense(BufferParam output, size_t outputBytes,
@@ -85,7 +85,7 @@ template<typename T>
 void sparseCooToCsrMetal(Param<T> outputValues, Param<int> outputRowIdx,
                          Param<int> outputColumns, CParam<T> inputValues,
                          CParam<int> inputRows, CParam<int> inputColumns,
-                         Param<int> cursor) {
+                         CParam<unsigned> permutation) {
     launchMetalCooToCsr(
         outputValues.bufferParam(), static_cast<size_t>(outputValues.dims().elements()) * sizeof(T),
         outputRowIdx.bufferParam(), static_cast<size_t>(outputRowIdx.dims().elements()) * sizeof(int),
@@ -93,7 +93,7 @@ void sparseCooToCsrMetal(Param<T> outputValues, Param<int> outputRowIdx,
         inputValues.bufferParam(), static_cast<size_t>(inputValues.dims().elements()) * sizeof(T),
         inputRows.bufferParam(), static_cast<size_t>(inputRows.dims().elements()) * sizeof(int),
         inputColumns.bufferParam(), static_cast<size_t>(inputColumns.dims().elements()) * sizeof(int),
-        cursor.bufferParam(), static_cast<size_t>(cursor.dims().elements()) * sizeof(int),
+        permutation.bufferParam(), static_cast<size_t>(permutation.dims().elements()) * sizeof(int),
         static_cast<size_t>(outputRowIdx.dims(0) - 1),
         static_cast<size_t>(inputValues.dims().elements()),
         static_cast<af_dtype>(af::dtype_traits<T>::af_type));

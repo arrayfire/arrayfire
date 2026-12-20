@@ -25,7 +25,7 @@
 #include <queue.hpp>
 #include <reduce.hpp>
 #include <where.hpp>
-#include <kernel/sort_by_key.hpp>
+#include <sort_index.hpp>
 
 
 using arrayfire::common::cast;
@@ -123,18 +123,14 @@ SparseArray<T> sparseConvertStorageToStorage(const SparseArray<T> &in) {
             converted.getRowIdx(), converted.getColIdx(), in.getValues(),
             in.getRowIdx(), in.getColIdx());
     } else if (src == AF_STORAGE_COO && dest == AF_STORAGE_CSR) {
-        auto sortedValues = copyArray<T>(in.getValues());
-        auto sortedRows   = copyArray<int>(in.getRowIdx());
-        auto sortedCols   = copyArray<int>(in.getColIdx());
-        getQueue().enqueueNative(kernel::sortByKeyMetal<int, int>, sortedRows,
-                                 sortedCols, 0, true);
-        getQueue().enqueueNative(kernel::sortByKeyMetal<int, T>, sortedRows,
-                                 sortedValues, 0, true);
-        auto cursor = createEmptyArray<int>(dim4(in.dims()[0]));
+        // A single stable permutation must reorder both columns and values.
+        auto sortedRows = createEmptyArray<int>(dim4(0));
+        auto order = createEmptyArray<unsigned>(dim4(0));
+        if (in.getNNZ()) sort_index(sortedRows, order, in.getRowIdx(), 0, true);
         getQueue().enqueueNative(
             kernel::sparseCooToCsrMetal<T>, converted.getValues(),
-            converted.getRowIdx(), converted.getColIdx(), sortedValues,
-            sortedRows, sortedCols, cursor);
+            converted.getRowIdx(), converted.getColIdx(), in.getValues(),
+            sortedRows, in.getColIdx(), order);
     } else {
         // Should never come here
         AF_ERROR("Metal Backend invalid conversion combination",

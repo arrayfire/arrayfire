@@ -1356,22 +1356,18 @@ TestOutputArrayType TestOutputArrayInfo::getOutputArrayType() {
 // TODO: perform conversion on device for CUDA and OpenCL
 template<typename T>
 af_err conv_image(af_array *out, af_array in) {
-    af_array outArray;
+    af::dim4 idims;
+    af_err err = af_get_dims(&idims[0], &idims[1], &idims[2], &idims[3], in);
+    if (err != AF_SUCCESS) return err;
 
-    dim_t d0, d1, d2, d3;
-    af_get_dims(&d0, &d1, &d2, &d3, in);
-    af::dim4 idims(d0, d1, d2, d3);
+    const dim_t nElems = idims.elements();
+    vector<float> in_data(nElems);
+    err = af_get_data_ptr(in_data.data(), in);
+    if (err != AF_SUCCESS) return err;
 
-    dim_t nElems = 0;
-    af_get_elements(&nElems, in);
-
-    float *in_data = new float[nElems];
-    af_get_data_ptr(in_data, in);
-
-    T *out_data = new T[nElems];
-
+    vector<T> out_data(nElems);
     af_dtype out_type = (af_dtype)af::dtype_traits<T>::af_type;
-    for (int i = 0; i < (int)nElems; i++) {
+    for (dim_t i = 0; i < nElems; i++) {
         if (out_type == s8) {
             // shift to avoid overflow
             out_data[i] = (T)(std::trunc(in_data[i]) - 128.f);
@@ -1380,14 +1376,8 @@ af_err conv_image(af_array *out, af_array in) {
         }
     }
 
-    af_create_array(&outArray, out_data, idims.ndims(), idims.get(), out_type);
-
-    std::swap(*out, outArray);
-
-    delete[] in_data;
-    delete[] out_data;
-
-    return AF_SUCCESS;
+    return af_create_array(out, out_data.data(), idims.ndims(), idims.get(),
+                           out_type);
 }
 
 #define INSTANTIATE(To) \

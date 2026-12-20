@@ -71,14 +71,14 @@ const char* histogramFunctionName(const af_dtype type) {
 
 const char* morphFunctionName(const af_dtype type) {
     switch (type) {
-        case f32: return "morph_float";
-        case s32: return "morph_int";
-        case u32: return "morph_uint";
-        case s8: return "morph_char";
+        case f32: return "morph_chunked_float";
+        case s32: return "morph_chunked_int";
+        case u32: return "morph_chunked_uint";
+        case s8: return "morph_chunked_char";
         case u8:
-        case b8: return "morph_uchar";
-        case s16: return "morph_short";
-        case u16: return "morph_ushort";
+        case b8: return "morph_chunked_uchar";
+        case s16: return "morph_chunked_short";
+        case u16: return "morph_chunked_ushort";
         default: return nullptr;
     }
 }
@@ -127,6 +127,7 @@ const char* dotFunctionName(const af_dtype type) {
 
 const char* gemmFunctionName(const af_dtype type) {
     switch (type) {
+        case f16: return "gemm_half";
         case f32: return "gemm_float";
         case c32: return "gemm_cfloat";
         default: return nullptr;
@@ -221,20 +222,6 @@ const char* luFactorFunctionName(const af_dtype t) {
                                : nullptr;
 }
 
-const char* qrFunctionName(const af_dtype t) {
-    return t == f32 ? "qr_float" : t == c32 ? "qr_cfloat" : nullptr;
-}
-
-const char* floodFillFunctionName(const af_dtype type) {
-    switch (type) {
-        case f32: return "flood_fill_float";
-        case u32: return "flood_fill_uint";
-        case u16: return "flood_fill_ushort";
-        case u8: return "flood_fill_uchar";
-        default: return nullptr;
-    }
-}
-
 const char* indexFunctionName(const af_dtype type) {
     switch (type) {
         case f32: return "index_float";
@@ -300,51 +287,6 @@ const char* sortFunctionName(const af_dtype type) {
         case b8: return "sort_uchar";
         case s16: return "sort_short";
         case u16: return "sort_ushort";
-        default: return nullptr;
-    }
-}
-
-const char* sortByKeyFunctionName(const af_dtype keyType,
-                                  const af_dtype valueType) {
-    const auto suffix = [](const af_dtype type, const bool allowComplex) {
-        switch (type) {
-            case f32: return "float";
-            case c32: return allowComplex ? "cfloat" : nullptr;
-            case s32: return "int";
-            case u32: return "uint";
-            case s64: return "long";
-            case u64: return "ulong";
-            case s8:
-            case b8: return "char";
-            case u8: return "uchar";
-            case s16: return "short";
-            case u16: return "ushort";
-            default: return static_cast<const char*>(nullptr);
-        }
-    };
-    const char* key = suffix(keyType, false);
-    const char* value = suffix(valueType, true);
-    if (!key || !value) return nullptr;
-    static thread_local std::string name;
-    name = "sort_by_key_";
-    name += key;
-    name += "_";
-    name += value;
-    return name.c_str();
-}
-
-const char* sortIndexFunctionName(const af_dtype type) {
-    switch (type) {
-        case f32: return "sort_index_float";
-        case s32: return "sort_index_int";
-        case u32: return "sort_index_uint";
-        case s64: return "sort_index_long";
-        case u64: return "sort_index_ulong";
-        case s8: return "sort_index_char";
-        case u8:
-        case b8: return "sort_index_uchar";
-        case s16: return "sort_index_short";
-        case u16: return "sort_index_ushort";
         default: return nullptr;
     }
 }
@@ -946,37 +888,6 @@ const char* susanNonMaxFunctionName(const af_dtype type) {
     }
 }
 
-const char* svdInitFunctionName(const af_dtype type) {
-    switch (type) {
-        case f32: return "svd_init_float";
-        case c32: return "svd_init_cfloat";
-        default: return nullptr;
-    }
-}
-
-const char* svdStageFunctionName(const af_dtype type) {
-    switch (type) {
-        case f32: return "svd_stage_float";
-        case c32: return "svd_stage_cfloat";
-        default: return nullptr;
-    }
-}
-
-const char* svdSortFunctionName(const af_dtype type) {
-    switch (type) {
-        case f32: return "svd_sort_float";
-        case c32: return "svd_sort_cfloat";
-        default: return nullptr;
-    }
-}
-
-const char* svdFinalizeFunctionName(const af_dtype type) {
-    switch (type) {
-        case f32: return "svd_finalize_float";
-        case c32: return "svd_finalize_cfloat";
-        default: return nullptr;
-    }
-}
 
 }  // namespace kernel
 }  // namespace metal

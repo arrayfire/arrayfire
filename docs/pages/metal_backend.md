@@ -74,8 +74,9 @@ ArrayFire. This preserves ordering with ArrayFire operations and makes
 passing it to `afmtl::submit`.
 
 `afmtl::array` creates an ArrayFire array backed by a contiguous
-`MTL::Buffer`. ArrayFire retains the buffer, so the caller's ownership is
-unchanged.
+`MTL::Buffer` on the active device. Use `MTL::StorageModeShared` so host
+operations can access its contents. ArrayFire retains the buffer, so the
+caller’s ownership is unchanged.
 
 # Current limitations
 

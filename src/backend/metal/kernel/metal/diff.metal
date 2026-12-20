@@ -19,13 +19,13 @@ kernel void NAME(const device TYPE* input [[buffer(0)]],                    \
     const ulong total = params.outputDims[0] * params.outputDims[1] *        \
                         params.outputDims[2] * params.outputDims[3];         \
     if (gid >= total) return;                                                \
-    ulong position = gid;                                                    \
-    const ulong x = position % params.outputDims[0];                         \
-    position /= params.outputDims[0];                                        \
-    const ulong y = position % params.outputDims[1];                         \
-    position /= params.outputDims[1];                                        \
-    const ulong z = position % params.outputDims[2];                         \
-    const ulong w = position / params.outputDims[2];                         \
+    uint position = gid;                                                    \
+    const ulong x = position % uint(params.outputDims[0]);                  \
+    position /= uint(params.outputDims[0]);                                 \
+    const ulong y = position % uint(params.outputDims[1]);                  \
+    position /= uint(params.outputDims[1]);                                 \
+    const ulong z = position % uint(params.outputDims[2]);                  \
+    const ulong w = position / uint(params.outputDims[2]);                  \
     const ulong inputOffset = x + y * params.inputStrides[1] +               \
         z * params.inputStrides[2] + w * params.inputStrides[3];             \
     const ulong outputOffset = x + y * params.outputStrides[1] +             \
@@ -42,13 +42,13 @@ kernel void NAME(const device TYPE* input [[buffer(0)]],                    \
     const ulong total = params.outputDims[0] * params.outputDims[1] *        \
                         params.outputDims[2] * params.outputDims[3];         \
     if (gid >= total) return;                                                \
-    ulong position = gid;                                                    \
-    const ulong x = position % params.outputDims[0];                         \
-    position /= params.outputDims[0];                                        \
-    const ulong y = position % params.outputDims[1];                         \
-    position /= params.outputDims[1];                                        \
-    const ulong z = position % params.outputDims[2];                         \
-    const ulong w = position / params.outputDims[2];                         \
+    uint position = gid;                                                    \
+    const ulong x = position % uint(params.outputDims[0]);                  \
+    position /= uint(params.outputDims[0]);                                 \
+    const ulong y = position % uint(params.outputDims[1]);                  \
+    position /= uint(params.outputDims[1]);                                 \
+    const ulong z = position % uint(params.outputDims[2]);                  \
+    const ulong w = position / uint(params.outputDims[2]);                  \
     const ulong inputOffset = x + y * params.inputStrides[1] +               \
         z * params.inputStrides[2] + w * params.inputStrides[3];             \
     const ulong outputOffset = x + y * params.outputStrides[1] +             \

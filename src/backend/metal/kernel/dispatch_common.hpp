@@ -60,7 +60,9 @@ struct MomentsParams {
     uint64_t inputDims[4];
     uint64_t outputStrides[4];
     uint64_t inputStrides[4];
+    uint64_t partialGroups;
     uint32_t moment;
+    uint32_t threadgroupSize;
 };
 
 struct HistogramParams {
@@ -71,6 +73,7 @@ struct HistogramParams {
     float minValue;
     float maxValue;
     uint32_t linear;
+    uint32_t threadgroupSize;
 };
 
 struct MorphParams {
@@ -200,48 +203,6 @@ struct PivotParams {
     uint64_t outputCount, pivotCount;
 };
 
-// Parameters shared by the native Metal solve kernels.  The kernels operate
-// directly on ArrayFire's strided buffers; no host-side view of the data is
-// needed.  batchZ is kept separately so a linear batch id can be mapped back
-// to the third and fourth dimensions without relying on contiguous storage.
-struct SolveParams {
-    uint64_t rows;
-    uint64_t columns;
-    uint64_t rhsColumns;
-    uint64_t aStrides[4];
-    uint64_t bStrides[4];
-    uint64_t pivotStrides[4];
-    uint32_t batch;
-    uint32_t batchZ;
-    uint32_t upper;
-    uint32_t unit;
-};
-
-struct SolveGramParams {
-    uint64_t rows;
-    uint64_t columns;
-    uint64_t rank;
-    uint64_t rhsColumns;
-    uint64_t aStrides[4];
-    uint64_t bStrides[4];
-    uint64_t gramStrides[4];
-    uint64_t rhsStrides[4];
-    uint32_t batch;
-    uint32_t batchZ;
-    uint32_t underdetermined;
-};
-
-struct SolveExpandParams {
-    uint64_t rows;
-    uint64_t columns;
-    uint64_t rhsColumns;
-    uint64_t aStrides[4];
-    uint64_t yStrides[4];
-    uint64_t outputStrides[4];
-    uint32_t batch;
-    uint32_t batchZ;
-};
-
 struct SparseMatmulParams {
     uint64_t sourceRows;
     uint64_t sourceColumns;
@@ -250,6 +211,7 @@ struct SparseMatmulParams {
     uint64_t outputStrides[4];
     uint64_t rhsStrides[4];
     uint32_t operation;
+    uint32_t grouped;
 };
 
 struct TopKParams {
@@ -258,6 +220,7 @@ struct TopKParams {
     uint64_t outputStrides[4];
     uint64_t k;
     uint32_t ascending;
+    uint32_t runs;
 };
 
 const char* hsvRgbFunctionName(const af_dtype type, const bool hsvToRgb);
@@ -290,9 +253,6 @@ const char* rotateFunctionName(const af_dtype t);
 
 const char* luFunctionName(const af_dtype t);
 const char* luFactorFunctionName(const af_dtype t);
-const char* qrFunctionName(const af_dtype t);
-
-const char* floodFillFunctionName(const af_dtype type);
 
 const char* indexFunctionName(const af_dtype type);
 
@@ -301,11 +261,6 @@ const char* assignFunctionName(const af_dtype type);
 const char* transformFunctionName(const af_dtype type);
 
 const char* sortFunctionName(const af_dtype type);
-
-const char* sortByKeyFunctionName(const af_dtype keyType,
-                                  const af_dtype valueType);
-
-const char* sortIndexFunctionName(const af_dtype type);
 
 const char* scanFunctionName(const af_dtype inputType,
                              const af_dtype outputType);
@@ -339,6 +294,12 @@ struct ScanParams {
     uint32_t inclusive;
 };
 
+struct ScanTotalsParams {
+    uint64_t tileCount;
+    uint64_t blockCount;
+    uint32_t operation;
+};
+
 struct ScanByKeyParams {
     uint64_t dims[4];
     int64_t outputStrides[4];
@@ -347,6 +308,12 @@ struct ScanByKeyParams {
     uint32_t dimension;
     uint32_t operation;
     uint32_t inclusive;
+};
+
+struct ScanByKeyTotalsParams {
+    uint64_t tileCount;
+    uint64_t blockCount;
+    uint32_t operation;
 };
 
 struct MeanParams {
@@ -403,7 +370,7 @@ struct ReduceByKeyParams {
     int64_t outputStrides[4];
     uint64_t inputDims[4];
     int64_t inputStrides[4];
-    int64_t keyStride;
+    uint32_t parallel;
     uint32_t dimension;
     uint32_t operation;
     uint32_t nReduced;
@@ -543,8 +510,9 @@ struct RandomParams {
 
 struct MersenneParams {
     uint64_t elements;
+    uint64_t elementsPerBlock;
     uint32_t mask;
-    uint32_t reserved;
+    uint32_t blocks;
 };
 
 struct MersenneInitParams {
@@ -581,7 +549,10 @@ struct SparseArithParams {
     uint32_t nonzeros;
     uint32_t rows;
     uint32_t columns;
-    uint32_t rhsStride;
+    int64_t rhsStride0;
+    int64_t rhsStride1;
+    int64_t outputStride0;
+    int64_t outputStride1;
     uint32_t csr;
     uint32_t reverse;
     uint32_t operation;
@@ -671,21 +642,6 @@ struct ExampleFunctionParams {
 
 const char* exampleFunctionName(af_dtype type);
 
-struct SortByKeyParams {
-    uint64_t dims[4];
-    uint64_t keyStrides[4];
-    uint64_t valueStrides[4];
-    uint32_t ascending;
-    uint32_t dimension;
-};
-
-struct SortParams {
-    uint64_t dims[4];
-    uint64_t strides[4];
-    uint32_t ascending;
-    uint32_t dimension;
-};
-
 struct TransformParams {
     uint64_t outputDims[4];
     int64_t outputStrides[4];
@@ -745,15 +701,30 @@ struct CannyParams {
 };
 
 struct RegionsParams {
-    uint64_t dims[4];
-    uint64_t outputStrides[4];
-    uint64_t inputStrides[4];
+    uint64_t width;
+    uint64_t height;
+    uint64_t inputStrideX;
+    uint64_t inputStrideY;
     uint32_t connectivity;
+};
+
+struct RegionsScanParams {
+    uint64_t count;
+    uint32_t rootFlags;
+};
+
+struct RegionsCountParams {
+    uint64_t count;
+};
+
+struct RegionsValidationParams {
+    uint32_t maxLabels;
 };
 
 struct DiffusionParams {
     uint64_t dims[4];
-    uint64_t strides[4];
+    uint64_t inputStrides[4];
+    uint64_t outputStrides[4];
     float dt;
     float mct;
     uint32_t flux;
@@ -934,13 +905,6 @@ const char* susanResponseFunctionName(const af_dtype type);
 
 const char* susanNonMaxFunctionName(const af_dtype type);
 
-const char* svdInitFunctionName(const af_dtype type);
-
-const char* svdStageFunctionName(const af_dtype type);
-
-const char* svdSortFunctionName(const af_dtype type);
-
-const char* svdFinalizeFunctionName(const af_dtype type);
 
 }  // namespace kernel
 }  // namespace metal

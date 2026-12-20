@@ -11,8 +11,11 @@
 
 #include <Array.hpp>
 #include <err_metal.hpp>
+#include <kernel/compact.hpp>
 #include <kernel/dispatch_common.hpp>
 #include <kernel/metal_runtime.hpp>
+#include <kernel/reduce.hpp>
+#include <kernel/scan.hpp>
 #include <Param.hpp>
 #include <platform.hpp>
 
@@ -20,6 +23,8 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -28,23 +33,6 @@ namespace metal {
 namespace kernel {
 
 namespace {
-
-struct CholeskyParams {
-    uint64_t n;
-    int64_t stride0;
-    int64_t stride1;
-    uint32_t step;
-    uint32_t upper;
-    uint32_t phase;
-};
-
-const char* choleskyFunctionName(const af_dtype type) {
-    switch (type) {
-        case f32: return "cholesky_float";
-        case c32: return "cholesky_cfloat";
-        default: return nullptr;
-    }
-}
 
 const char* convolveFunctionName(const af_dtype inputType,
                                  const af_dtype filterType,
@@ -152,83 +140,6 @@ void launchConvolveNNKernel(const std::string& functionName,
 
 }  // namespace
 
-bool supportsMetalCholesky(const af_dtype type) noexcept {
-    return choleskyFunctionName(type) != nullptr;
-}
-
-void launchMetalCholesky(BufferParam inout, const af::dim4& dims,
-                         const af::dim4& strides, const bool upper,
-                         const af_dtype type, int* info) {
-    if (!inout.buffer) {
-        AF_ERROR("Could not allocate Metal Cholesky buffer", AF_ERR_NO_MEM);
-    }
-    const char* functionName = choleskyFunctionName(type);
-    if (!functionName) {
-        AF_ERROR("Input type is not supported by the Metal Cholesky kernel",
-                 AF_ERR_NOT_SUPPORTED);
-    }
-
-    const uint64_t order = static_cast<uint64_t>(dims[0]);
-    if (dims[1] != dims[0] || dims[2] != 1 || dims[3] != 1) {
-        AF_ERROR("Metal Cholesky requires a single square matrix",
-                 AF_ERR_ARG);
-    }
-    auto statusBuffer = NS::TransferPtr(metalDevice()->newBuffer(
-        sizeof(int), MTL::ResourceStorageModeShared));
-    if (!statusBuffer) {
-        AF_ERROR("Could not allocate Metal Cholesky status buffer",
-                 AF_ERR_NO_MEM);
-    }
-    *static_cast<int*>(statusBuffer->contents()) = 0;
-
-    auto commandBuffer =
-        NS::RetainPtr(metalCommandQueue()->commandBuffer());
-    auto encoder = commandBuffer
-                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
-                       : nullptr;
-    if (!commandBuffer || !encoder) {
-        AF_ERROR("Could not create a Metal Cholesky command encoder",
-                 AF_ERR_RUNTIME);
-    }
-    auto* pipeline = metalPipeline(functionName);
-    encoder->setComputePipelineState(pipeline);
-    encoder->setBuffer(inout.buffer, inout.offset, 0);
-    encoder->setBuffer(statusBuffer.get(), 0, 1);
-
-    CholeskyParams params{};
-    params.n       = order;
-    params.stride0 = static_cast<int64_t>(strides[0]);
-    params.stride1 = static_cast<int64_t>(strides[1]);
-    params.upper   = upper;
-    const auto width = std::min<NS::UInteger>(
-        256, pipeline->maxTotalThreadsPerThreadgroup());
-    for (uint32_t step = 0; step < order; ++step) {
-        params.step = step;
-        params.phase = 0;
-        encoder->setBytes(&params, sizeof(params), 2);
-        encoder->dispatchThreads(MTL::Size(order, 1, 1),
-                                 MTL::Size(width, 1, 1));
-        encoder->memoryBarrier(MTL::BarrierScopeBuffers);
-        params.phase = 1;
-        encoder->setBytes(&params, sizeof(params), 2);
-        encoder->dispatchThreads(MTL::Size(order, 1, 1),
-                                 MTL::Size(width, 1, 1));
-        // Each step updates the factor that the next step reads. Dispatches
-        // recorded in the same encoder are otherwise free to overlap, so make
-        // the buffer writes visible before advancing the factorization.
-        encoder->memoryBarrier(MTL::BarrierScopeBuffers);
-    }
-    encoder->endEncoding();
-    submitCommandBuffer(commandBuffer.get());
-    syncCommandQueue();
-    if (commandBuffer->status() == MTL::CommandBufferStatusError) {
-        const std::string message = metalErrorDescription(
-            commandBuffer->error(), "Metal Cholesky dispatch failed");
-        AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
-    }
-    *info = *static_cast<int*>(statusBuffer->contents());
-}
-
 void launchMetalGemm(
     BufferParam output, const size_t outputBytes,
     const af::dim4& outputDims, const af::dim4& outputStrides, BufferParam lhs,
@@ -261,10 +172,91 @@ void launchMetalGemm(
     p.alphaImag      = alphaImag;
     p.betaReal       = betaReal;
     p.betaImag       = betaImag;
-    launchTwoInputKernel(output, outputBytes, lhs, lhsBytes, rhs, rhsBytes,
-                         &p, sizeof(p),
-                         static_cast<size_t>(outputDims.elements()),
-                         gemmFunctionName(type), "GEMM");
+    if (outputDims.elements() == 0) return;
+    UNUSED(outputBytes);
+    UNUSED(lhsBytes);
+    UNUSED(rhsBytes);
+    if (!output.buffer || !lhs.buffer || !rhs.buffer) {
+        AF_ERROR("Could not allocate Metal GEMM buffers", AF_ERR_NO_MEM);
+    }
+
+    auto commandBuffer =
+        NS::RetainPtr(metalCommandQueue()->commandBuffer());
+    auto encoder = commandBuffer
+                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
+                       : nullptr;
+    if (!commandBuffer || !encoder) {
+        AF_ERROR("Could not create a Metal GEMM command encoder",
+                 AF_ERR_RUNTIME);
+    }
+
+    const bool dense = (type == f32 || type == f16) &&
+                       lhsStrides[0] == 1 && rhsStrides[0] == 1 &&
+                       outputStrides[0] == 1 && lhsStrides[1] > 0 &&
+                       rhsStrides[1] > 0 && outputStrides[1] > 0 &&
+                       metalDevice()->supportsFamily(MTL::GPUFamilyApple7);
+    const bool useGemv = dense && p.n == 1 && p.k >= 32;
+    const bool useSimd = dense && p.m >= 8 && p.n >= 8 && p.k >= 8;
+    const size_t batches = outputDims[2] * outputDims[3];
+    const char* name = gemmFunctionName(type);
+    uint32_t simdTile = 8;
+    if (useGemv) {
+        name = type == f16 ? "gemv_half" : "gemv_float";
+    } else if (useSimd) {
+        // Keep enough independent groups for smaller output matrices.
+        const uint64_t area = uint64_t(p.m) * p.n;
+        if (area >= 256 * 256 && p.m >= 32 && p.n >= 32) {
+            simdTile = 32;
+            name = type == f16 ? "gemm_half_simd_32" : "gemm_float_simd_32";
+        } else if (area >= 128 * 128 && p.m >= 16 && p.n >= 16) {
+            simdTile = 16;
+            name = type == f16 ? "gemm_half_simd_16" : "gemm_float_simd_16";
+        } else {
+            name = type == f16 ? "gemm_half_simd_8" : "gemm_float_simd_8";
+        }
+        if (type == f32 && !p.transposeLhs && !p.transposeRhs &&
+            alphaReal == 1 && betaReal == 0 && p.k % 8 == 0 &&
+            lhsStrides[1] == p.m && rhsStrides[1] == p.k &&
+            outputStrides[1] == p.m &&
+            p.m % simdTile == 0 && p.n % simdTile == 0) {
+            name = simdTile == 32 ? "gemm_direct_32" :
+                   simdTile == 16 ? "gemm_direct_16" : "gemm_direct_8";
+        }
+    }
+    auto* pipeline = metalPipeline(name);
+    encoder->setComputePipelineState(pipeline);
+    encoder->setBuffer(lhs.buffer, lhs.offset, 0);
+    encoder->setBuffer(rhs.buffer, rhs.offset, 1);
+    encoder->setBuffer(output.buffer, output.offset, 2);
+    encoder->setBytes(&p, sizeof(p), 3);
+    if (useGemv) {
+        const size_t rows = p.transposeLhs ? 8 : 32;
+        encoder->dispatchThreadgroups(
+            MTL::Size((size_t(p.m) + rows - 1) / rows, 1, batches),
+            MTL::Size(32, 8, 1));
+    } else if (useSimd) {
+        encoder->dispatchThreadgroups(
+            MTL::Size((size_t(p.m) + simdTile - 1) / simdTile,
+                      (size_t(p.n) + simdTile - 1) / simdTile, batches),
+            MTL::Size(pipeline->threadExecutionWidth(), 1, 1));
+    } else {
+        constexpr NS::UInteger tile = 16;
+        const size_t bytes = tile * tile * (type == c32 ? 2 : 1) * sizeof(float);
+        encoder->setThreadgroupMemoryLength(bytes, 0);
+        encoder->setThreadgroupMemoryLength(bytes, 1);
+        const MTL::Size groups(p.m / tile + (p.m % tile != 0),
+                               p.n / tile + (p.n % tile != 0),
+                               outputDims[2] * outputDims[3]);
+        encoder->dispatchThreadgroups(groups, MTL::Size(tile, tile, 1));
+    }
+    encoder->endEncoding();
+    submitCommandBuffer(commandBuffer.get());
+    if (commandBuffer->status() == MTL::CommandBufferStatusError) {
+        const std::string message =
+            metalErrorDescription(commandBuffer->error(),
+                                  "Metal GEMM dispatch failed");
+        AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
+    }
 }
 
 bool supportsMetalIndex(const af_dtype type) noexcept {
@@ -386,32 +378,121 @@ void launchMetalTransform(BufferParam output, const size_t outputBytes,
                          transformFunctionName(type), "transform");
 }
 
+namespace {
+
+struct ParallelSortParams {
+    uint64_t dims[4];
+    uint64_t keyStrides[4];
+    uint64_t valueStrides[4];
+    uint64_t width;
+    uint32_t ascending, dimension, valueSize, inputPacked, outputPacked, tile;
+};
+
+void launchParallelSort(BufferParam keys, const af::dim4& dims,
+                        const af::dim4& keyStrides, BufferParam values,
+                        const af::dim4& valueStrides, size_t valueSize,
+                        size_t keyBytes, int dimension, bool ascending,
+                        af_dtype keyType) {
+    if (!keys.buffer || (valueSize && !values.buffer))
+        AF_ERROR("Could not allocate Metal sort buffers", AF_ERR_NO_MEM);
+    if (dims.elements() == 0) return;
+    const size_t total = static_cast<size_t>(dims.elements());
+    const size_t length = static_cast<size_t>(dims[dimension]);
+    const size_t vectors = total / length;
+    if (valueSize > 16 ||
+        (valueSize && total > std::numeric_limits<size_t>::max() / valueSize))
+        AF_ERROR("Metal sort scratch size overflow", AF_ERR_SIZE);
+    const size_t tiles = (length + 127) / 128;
+    const size_t groups = total / 128 + (total % 128 != 0);
+    if (vectors > std::numeric_limits<uint32_t>::max() / tiles ||
+        groups > std::numeric_limits<uint32_t>::max())
+        AF_ERROR("Metal sort dispatch exceeds grid size", AF_ERR_SIZE);
+
+    auto scratchKeys = NS::TransferPtr(metalDevice()->newBuffer(
+        keyBytes, MTL::ResourceStorageModePrivate));
+    auto scratchValues = NS::TransferPtr(metalDevice()->newBuffer(
+        valueSize ? total * valueSize : 1, MTL::ResourceStorageModePrivate));
+    if (!scratchKeys || !scratchValues)
+        AF_ERROR("Could not allocate Metal sort scratch", AF_ERR_NO_MEM);
+
+    ParallelSortParams params{};
+    for (int i = 0; i < 4; ++i) {
+        params.dims[i] = static_cast<uint64_t>(dims[i]);
+        params.keyStrides[i] = static_cast<uint64_t>(keyStrides[i]);
+        params.valueStrides[i] = static_cast<uint64_t>(valueStrides[i]);
+    }
+    params.ascending = ascending;
+    params.dimension = static_cast<uint32_t>(dimension);
+    params.valueSize = static_cast<uint32_t>(valueSize);
+    if (!valueSize) values = keys;
+    auto* pipeline = metalPipeline(sortFunctionName(keyType));
+    if (pipeline->maxTotalThreadsPerThreadgroup() < 128)
+        AF_ERROR("Metal sort requires 128 threads per threadgroup", AF_ERR_NOT_SUPPORTED);
+    auto commandBuffer = NS::RetainPtr(metalCommandQueue()->commandBuffer());
+    if (!commandBuffer)
+        AF_ERROR("Could not create Metal sort command buffer", AF_ERR_RUNTIME);
+
+    auto encode = [&](BufferParam inKeys, BufferParam inValues,
+                      BufferParam outKeys, BufferParam outValues,
+                      size_t groupCount) {
+        auto encoder = NS::RetainPtr(commandBuffer->computeCommandEncoder());
+        if (!encoder)
+            AF_ERROR("Could not create Metal sort encoder", AF_ERR_RUNTIME);
+        encoder->setComputePipelineState(pipeline);
+        encoder->setBuffer(inKeys.buffer, inKeys.offset, 0);
+        encoder->setBuffer(inValues.buffer, inValues.offset, 1);
+        encoder->setBuffer(outKeys.buffer, outKeys.offset, 2);
+        encoder->setBuffer(outValues.buffer, outValues.offset, 3);
+        encoder->setBytes(&params, sizeof(params), 4);
+        encoder->dispatchThreadgroups(MTL::Size(groupCount, 1, 1),
+                                      MTL::Size(128, 1, 1));
+        encoder->endEncoding();
+    };
+    BufferParam sk{scratchKeys.get(), 0}, sv{scratchValues.get(), 0};
+    params.tile = 1;
+    params.outputPacked = 1;
+    encode(keys, values, sk, sv, vectors * tiles);
+    params.tile = 0;
+    bool packed = true;
+    for (size_t width = 128; width < length; width *= 2) {
+        params.width = width;
+        params.inputPacked = packed;
+        params.outputPacked = !packed;
+        if (packed) encode(sk, sv, keys, values, groups);
+        else encode(keys, values, sk, sv, groups);
+        packed = !packed;
+    }
+    if (packed) {
+        params.width = 0;
+        params.inputPacked = 1;
+        params.outputPacked = 0;
+        encode(sk, sv, keys, values, groups);
+    }
+    submitCommandBuffer(commandBuffer.get());
+}
+
+}  // namespace
+
 bool supportsMetalSort(const af_dtype type) noexcept {
     return sortFunctionName(type) != nullptr;
 }
 
 void launchMetalSort(BufferParam inout, const size_t bytes,
-                     const af::dim4& dims,
-                     const af::dim4& strides, const int dimension,
-                     const bool ascending, const af_dtype type) {
-    SortParams params{};
-    for (int i = 0; i < 4; ++i) {
-        params.dims[i]    = static_cast<uint64_t>(dims[i]);
-        params.strides[i] = static_cast<uint64_t>(strides[i]);
-    }
-    params.ascending = ascending;
-    params.dimension = static_cast<uint32_t>(dimension);
-    launchSingleInputKernel(inout, bytes, dims, inout, bytes, &params,
-                            sizeof(params), sortFunctionName(type), "sort");
+                     const af::dim4& dims, const af::dim4& strides,
+                     const int dimension, const bool ascending,
+                     const af_dtype type) {
+    launchParallelSort(inout, dims, strides, inout, strides, 0,
+                       bytes, dimension, ascending, type);
 }
 
 bool supportsMetalSortByKey(const af_dtype keyType,
                             const af_dtype valueType) noexcept {
-    return sortByKeyFunctionName(keyType, valueType) != nullptr;
+    return supportsMetalSort(keyType) &&
+           (valueType == c32 || supportsMetalSort(valueType));
 }
 
 bool supportsMetalSortIndex(const af_dtype type) noexcept {
-    return sortIndexFunctionName(type) != nullptr;
+    return supportsMetalSort(type);
 }
 
 namespace {
@@ -460,19 +541,56 @@ void launchMetalTopK(BufferParam values, BufferParam indices,
     if (!commandBuffer || !encoder) {
         AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
     }
-    auto* pipeline = metalPipeline(topKFunctionName(type));
+    const size_t length = inputDims[0];
+    // A second pass pays off for long stripes or many repeated selections.
+    const bool split = length >= 262144 || (length >= 32768 && k >= 64);
+    const bool sort = length <= 256 && k >= 16;
+    const std::string name = topKFunctionName(type);
+    const char* suffix = split ? "_split" : sort ? "_sort" : "";
+    auto* pipeline = metalPipeline((name + suffix).c_str());
     encoder->setComputePipelineState(pipeline);
     encoder->setBuffer(input.buffer, input.offset, 0);
     encoder->setBuffer(values.buffer, values.offset, 1);
     encoder->setBuffer(indices.buffer, indices.offset, 2);
-    encoder->setBytes(&params, sizeof(params), 3);
 
     const size_t vectors =
         static_cast<size_t>(inputDims[1] * inputDims[2] * inputDims[3]);
-    const auto width =
-        std::min<NS::UInteger>(256, pipeline->maxTotalThreadsPerThreadgroup());
-    encoder->dispatchThreads(MTL::Size(vectors, 1, 1),
-                             MTL::Size(width, 1, 1));
+    NS::UInteger width = 1;
+    while (width < static_cast<NS::UInteger>(inputDims[0]) && width < 256 &&
+           width * 2 <= pipeline->maxTotalThreadsPerThreadgroup()) {
+        width *= 2;
+    }
+    // The sort path needs one lane per input element.
+    if (sort && width < length) {
+        pipeline = metalPipeline(name.c_str());
+        encoder->setComputePipelineState(pipeline);
+    }
+    // Split long vectors into sorted runs, one per lane of the final merge.
+    // Only indices are needed since values remain available in the input.
+    params.runs = split
+                      ? std::min<size_t>(width, (length + 4095) / 4096)
+                      : 1;
+    encoder->setBytes(&params, sizeof(params), 3);
+    // Only the merge pass reads buffer 4.
+    encoder->setBuffer(input.buffer, input.offset, 4);
+    NS::SharedPtr<MTL::Buffer> scratch;
+    if (split) {
+        const size_t bytes = vectors * params.runs * k * sizeof(uint32_t);
+        scratch = NS::TransferPtr(metalDevice()->newBuffer(
+            bytes, MTL::ResourceStorageModePrivate));
+        if (!scratch)
+            AF_ERROR("Could not allocate Metal top-k scratch", AF_ERR_NO_MEM);
+        encoder->setBuffer(scratch.get(), 0, 2);
+        encoder->dispatchThreadgroups(MTL::Size(vectors, params.runs, 1),
+                                      MTL::Size(width, 1, 1));
+        encoder->memoryBarrier(MTL::BarrierScopeBuffers);
+        const std::string mergeName = name + "_merge";
+        encoder->setComputePipelineState(metalPipeline(mergeName.c_str()));
+        encoder->setBuffer(indices.buffer, indices.offset, 2);
+        encoder->setBuffer(scratch.get(), 0, 4);
+    }
+    encoder->dispatchThreadgroups(MTL::Size(vectors, 1, 1),
+                                  MTL::Size(width, 1, 1));
     encoder->endEncoding();
     submitCommandBuffer(commandBuffer.get());
 }
@@ -483,46 +601,11 @@ void launchMetalSortByKey(BufferParam keys, const size_t keyBytes,
                           const af::dim4& valueStrides, const int dimension,
                           const bool ascending, const af_dtype keyType,
                           const af_dtype valueType) {
-    SortByKeyParams params{};
-    for (int i = 0; i < 4; ++i) {
-        params.dims[i]         = static_cast<uint64_t>(keyDims[i]);
-        params.keyStrides[i]   = static_cast<uint64_t>(keyStrides[i]);
-        params.valueStrides[i] = static_cast<uint64_t>(valueStrides[i]);
-    }
-    params.ascending = ascending;
-    params.dimension = static_cast<uint32_t>(dimension);
-
-    UNUSED(keyBytes);
-    UNUSED(valueBytes);
-    if (!keys.buffer || !values.buffer)
-        AF_ERROR("Could not allocate Metal sort-by-key buffers", AF_ERR_NO_MEM);
-    auto commandBuffer =
-        NS::RetainPtr(metalCommandQueue()->commandBuffer());
-    auto encoder = commandBuffer
-                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
-                       : nullptr;
-    if (!commandBuffer || !encoder)
-        AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
-    auto* pipeline = metalPipeline(
-        sortByKeyFunctionName(keyType, valueType));
-    encoder->setComputePipelineState(pipeline);
-    encoder->setBuffer(keys.buffer, keys.offset, 0);
-    encoder->setBuffer(values.buffer, values.offset, 1);
-    encoder->setBuffer(keys.buffer, keys.offset, 2);
-    encoder->setBuffer(values.buffer, values.offset, 3);
-    encoder->setBytes(&params, sizeof(params), 4);
-    const size_t vectors = static_cast<size_t>(keyDims.elements() /
-                                               keyDims[dimension]);
-    const auto width =
-        std::min<NS::UInteger>(256, pipeline->maxTotalThreadsPerThreadgroup());
-    encoder->dispatchThreads(MTL::Size(vectors, 1, 1), MTL::Size(width, 1, 1));
-    encoder->endEncoding();
-    submitCommandBuffer(commandBuffer.get());
-    if (commandBuffer->status() == MTL::CommandBufferStatusError) {
-        const std::string message = metalErrorDescription(
-            commandBuffer->error(), "Metal sort-by-key dispatch failed");
-        AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
-    }
+    UNUSED(valueType);
+    if (!keyDims.elements()) return;
+    launchParallelSort(keys, keyDims, keyStrides, values, valueStrides,
+                       valueBytes / static_cast<size_t>(keyDims.elements()),
+                       keyBytes, dimension, ascending, keyType);
 }
 
 void launchMetalSortIndex(BufferParam keys, const size_t keyBytes,
@@ -530,41 +613,9 @@ void launchMetalSortIndex(BufferParam keys, const size_t keyBytes,
                           const af::dim4& keyStrides, BufferParam values,
                           const af::dim4& valueStrides, const int dimension,
                           const bool ascending, const af_dtype keyType) {
-    SortByKeyParams params{};
-    for (int i = 0; i < 4; ++i) {
-        params.dims[i]         = static_cast<uint64_t>(keyDims[i]);
-        params.keyStrides[i]   = static_cast<uint64_t>(keyStrides[i]);
-        params.valueStrides[i] = static_cast<uint64_t>(valueStrides[i]);
-    }
-    params.ascending = ascending;
-    params.dimension = static_cast<uint32_t>(dimension);
-
-    UNUSED(keyBytes);
-    if (!keys.buffer || !values.buffer) {
-        AF_ERROR("Could not allocate Metal sort-index buffers", AF_ERR_NO_MEM);
-    }
-    auto commandBuffer =
-        NS::RetainPtr(metalCommandQueue()->commandBuffer());
-    auto encoder = commandBuffer
-                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
-                       : nullptr;
-    if (!commandBuffer || !encoder) {
-        AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
-    }
-    auto* pipeline = metalPipeline(sortIndexFunctionName(keyType));
-    encoder->setComputePipelineState(pipeline);
-    encoder->setBuffer(keys.buffer, keys.offset, 0);
-    encoder->setBuffer(values.buffer, values.offset, 1);
-    encoder->setBuffer(keys.buffer, keys.offset, 2);
-    encoder->setBuffer(values.buffer, values.offset, 3);
-    encoder->setBytes(&params, sizeof(params), 4);
-    const size_t vectors = static_cast<size_t>(keyDims.elements() /
-                                               keyDims[dimension]);
-    const auto width =
-        std::min<NS::UInteger>(256, pipeline->maxTotalThreadsPerThreadgroup());
-    encoder->dispatchThreads(MTL::Size(vectors, 1, 1), MTL::Size(width, 1, 1));
-    encoder->endEncoding();
-    submitCommandBuffer(commandBuffer.get());
+    launchParallelSort(keys, keyDims, keyStrides, values, valueStrides,
+                       sizeof(uint32_t), keyBytes, dimension,
+                       ascending, keyType);
 }
 
 namespace {
@@ -586,7 +637,7 @@ bool supportsMetalSparseMatmul(const af_dtype type) noexcept {
 void launchMetalSparseMatmul(
     BufferParam output, const af::dim4& outputDims,
     const af::dim4& outputStrides, BufferParam values, BufferParam rowIndex,
-    BufferParam columnIndex, BufferParam rhs, const af::dim4& rhsStrides,
+    BufferParam columnIndex, BufferParam permutation, BufferParam rhs, const af::dim4& rhsStrides,
     const af::dim4& sparseDims, const af_mat_prop operation,
     const af_dtype type) {
     if (!output.buffer || !values.buffer || !rowIndex.buffer ||
@@ -604,6 +655,7 @@ void launchMetalSparseMatmul(
         params.outputStrides[i] = static_cast<uint64_t>(outputStrides[i]);
         params.rhsStrides[i]    = static_cast<uint64_t>(rhsStrides[i]);
     }
+    params.grouped = permutation.buffer != nullptr;
     params.operation = operation == AF_MAT_NONE
                            ? 0
                            : operation == AF_MAT_TRANS ? 1 : 2;
@@ -624,6 +676,9 @@ void launchMetalSparseMatmul(
     encoder->setBuffer(columnIndex.buffer, columnIndex.offset, 3);
     encoder->setBuffer(rhs.buffer, rhs.offset, 4);
     encoder->setBytes(&params, sizeof(params), 5);
+    // The ordinary CSR path does not read the permutation.
+    if (!permutation.buffer) permutation = columnIndex;
+    encoder->setBuffer(permutation.buffer, permutation.offset, 6);
 
     constexpr NS::UInteger width = 8;
     encoder->dispatchThreads(
@@ -654,9 +709,123 @@ void launchMetalScan(BufferParam output, const size_t outputBytes,
     params.dimension = static_cast<uint32_t>(dimension);
     params.operation = operation;
     params.inclusive = inclusive;
-    launchSingleInputKernel(output, outputBytes, dims, input, inputBytes,
-                            &params, sizeof(params),
-                            scanFunctionName(inputType, outputType), "scan");
+
+    constexpr size_t tileLength = 4096;
+    constexpr size_t threadgroupSize = 256;
+    const size_t outputCount = static_cast<size_t>(dims.elements());
+    const size_t scanLength = static_cast<size_t>(dims[dimension]);
+    if (outputCount == 0) return;
+    UNUSED(inputBytes);
+
+    const char* baseName = scanFunctionName(inputType, outputType);
+    if (!baseName)
+        AF_ERROR("Scan type is not supported by Metal", AF_ERR_NOT_SUPPORTED);
+    const std::string tileName = std::string(baseName) + "_tile";
+    const std::string totalsName =
+        std::string(baseName) + "_totals_scan";
+    const std::string applyName = std::string(baseName) + "_apply";
+    auto* tilePipeline = metalPipeline(tileName.c_str());
+    auto* totalsPipeline = metalPipeline(totalsName.c_str());
+    auto* applyPipeline = metalPipeline(applyName.c_str());
+    if (scanLength >
+        std::numeric_limits<size_t>::max() - (tileLength - 1))
+        AF_ERROR("Metal scan tile count overflow", AF_ERR_SIZE);
+    const size_t tileCount = (scanLength + tileLength - 1) / tileLength;
+    constexpr size_t totalsPerBlock = 4096;
+    if (tileCount >
+        std::numeric_limits<size_t>::max() - (totalsPerBlock - 1))
+        AF_ERROR("Metal scan totals block count overflow", AF_ERR_SIZE);
+    const size_t blockCount =
+        (tileCount + totalsPerBlock - 1) / totalsPerBlock;
+    const size_t lineCount = outputCount / scanLength;
+    if (lineCount > std::numeric_limits<size_t>::max() / tileCount)
+        AF_ERROR("Metal scan scratch size overflow", AF_ERR_SIZE);
+    const size_t partialCount = lineCount * tileCount;
+    if (outputBytes == 0 || outputBytes % outputCount != 0)
+        AF_ERROR("Metal scan output size is invalid", AF_ERR_SIZE);
+    const size_t elementBytes = outputBytes / outputCount;
+    if (partialCount > std::numeric_limits<size_t>::max() / elementBytes)
+        AF_ERROR("Metal scan scratch size overflow", AF_ERR_SIZE);
+    if (lineCount > std::numeric_limits<size_t>::max() / blockCount)
+        AF_ERROR("Metal scan block scratch size overflow", AF_ERR_SIZE);
+    const size_t blockPartialCount = lineCount * blockCount;
+    if (blockPartialCount >
+        std::numeric_limits<size_t>::max() / elementBytes)
+        AF_ERROR("Metal scan block scratch size overflow", AF_ERR_SIZE);
+    if (tileCount > std::numeric_limits<uint32_t>::max() ||
+        blockCount > std::numeric_limits<uint32_t>::max() ||
+        lineCount > std::numeric_limits<uint32_t>::max())
+        AF_ERROR("Metal scan dispatch exceeds the supported grid size",
+                 AF_ERR_SIZE);
+    const size_t partialBytes = partialCount * elementBytes;
+    const size_t blockPartialBytes = blockPartialCount * elementBytes;
+    auto tileTotals = NS::TransferPtr(metalDevice()->newBuffer(
+        partialBytes, MTL::ResourceStorageModePrivate));
+    auto tilePrefixes = NS::TransferPtr(metalDevice()->newBuffer(
+        partialBytes, MTL::ResourceStorageModePrivate));
+    auto blockTotals = NS::TransferPtr(metalDevice()->newBuffer(
+        blockPartialBytes, MTL::ResourceStorageModePrivate));
+    if (!tileTotals || !tilePrefixes || !blockTotals)
+        AF_ERROR("Could not allocate Metal scan scratch", AF_ERR_NO_MEM);
+    ScanTotalsParams totalsParams{tileCount, blockCount, operation};
+
+    auto commandBuffer =
+        NS::RetainPtr(metalCommandQueue()->commandBuffer());
+    auto encoder = commandBuffer
+                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
+                       : nullptr;
+    if (!commandBuffer || !encoder)
+        AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
+    encoder->setComputePipelineState(tilePipeline);
+    encoder->setBuffer(input.buffer, input.offset, 0);
+    encoder->setBuffer(output.buffer, output.offset, 1);
+    encoder->setBuffer(tileTotals.get(), 0, 2);
+    encoder->setBytes(&params, sizeof(params), 3);
+    encoder->dispatchThreadgroups(MTL::Size(tileCount, lineCount, 1),
+                                  MTL::Size(threadgroupSize, 1, 1));
+    encoder->memoryBarrier(MTL::BarrierScopeBuffers);
+    encoder->setComputePipelineState(totalsPipeline);
+    encoder->setBuffer(tileTotals.get(), 0, 0);
+    encoder->setBuffer(tilePrefixes.get(), 0, 1);
+    encoder->setBuffer(blockTotals.get(), 0, 2);
+    encoder->setBytes(&totalsParams, sizeof(totalsParams), 3);
+    encoder->dispatchThreadgroups(MTL::Size(blockCount, lineCount, 1),
+                                  MTL::Size(threadgroupSize, 1, 1));
+    encoder->memoryBarrier(MTL::BarrierScopeBuffers);
+    encoder->setComputePipelineState(applyPipeline);
+    encoder->setBuffer(tilePrefixes.get(), 0, 0);
+    encoder->setBuffer(blockTotals.get(), 0, 1);
+    encoder->setBuffer(output.buffer, output.offset, 2);
+    encoder->setBytes(&params, sizeof(params), 3);
+    encoder->setBytes(&totalsParams, sizeof(totalsParams), 4);
+    encoder->dispatchThreadgroups(MTL::Size(tileCount, lineCount, 1),
+                                  MTL::Size(threadgroupSize, 1, 1));
+    encoder->endEncoding();
+
+    auto totalsLifetime = std::shared_ptr<MTL::Buffer>(
+        tileTotals.get(), [](MTL::Buffer* buffer) { buffer->release(); });
+    auto prefixLifetime = std::shared_ptr<MTL::Buffer>(
+        tilePrefixes.get(), [](MTL::Buffer* buffer) { buffer->release(); });
+    auto blockLifetime = std::shared_ptr<MTL::Buffer>(
+        blockTotals.get(), [](MTL::Buffer* buffer) { buffer->release(); });
+    tileTotals->retain();
+    tilePrefixes->retain();
+    blockTotals->retain();
+    commandBuffer->addCompletedHandler(
+        [partials = std::move(totalsLifetime),
+         prefixes = std::move(prefixLifetime),
+         blocks = std::move(blockLifetime)](MTL::CommandBuffer*) {
+            static_cast<void>(partials);
+            static_cast<void>(prefixes);
+            static_cast<void>(blocks);
+        });
+    submitCommandBuffer(commandBuffer.get());
+    if (commandBuffer->status() == MTL::CommandBufferStatusError) {
+        const std::string message =
+            metalErrorDescription(commandBuffer->error(),
+                                  "Metal scan dispatch failed");
+        AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
+    }
 }
 
 bool supportsMetalScanByKey(const af_dtype keyType,
@@ -682,10 +851,184 @@ void launchMetalScanByKey(BufferParam output, const size_t outputBytes,
     params.dimension = static_cast<uint32_t>(dimension);
     params.operation = operation;
     params.inclusive = inclusive;
-    launchTwoInputKernel(
-        output, outputBytes, keys, keyBytes, input, inputBytes, &params,
-        sizeof(params), static_cast<size_t>(dims.elements()),
-        scanByKeyFunctionName(keyType, valueType), "scan-by-key");
+
+    constexpr size_t tileLength = 4096;
+    constexpr size_t threadgroupSize = 256;
+    const size_t outputCount = static_cast<size_t>(dims.elements());
+    const size_t scanLength = static_cast<size_t>(dims[dimension]);
+    if (outputCount == 0) return;
+    UNUSED(outputBytes);
+
+    const char* functionName = scanByKeyFunctionName(keyType, valueType);
+    if (!functionName)
+        AF_ERROR("Scan-by-key type is not supported by Metal",
+                 AF_ERR_NOT_SUPPORTED);
+    const std::string tileName =
+        std::string(functionName) + "_tile_scan";
+    const std::string totalsName =
+        std::string(functionName) + "_totals_scan";
+    const std::string applyName =
+        std::string(functionName) + "_carry_apply";
+    auto* tilePipeline = metalPipeline(tileName.c_str());
+    auto* totalsPipeline = metalPipeline(totalsName.c_str());
+    auto* applyPipeline = metalPipeline(applyName.c_str());
+    if (scanLength >
+        std::numeric_limits<size_t>::max() - (tileLength - 1))
+        AF_ERROR("Metal scan-by-key tile count overflow", AF_ERR_SIZE);
+    const size_t tileCount = (scanLength + tileLength - 1) / tileLength;
+    constexpr size_t summariesPerBlock = 4096;
+    if (tileCount >
+        std::numeric_limits<size_t>::max() - (summariesPerBlock - 1))
+        AF_ERROR("Metal scan-by-key summary block count overflow", AF_ERR_SIZE);
+    const size_t blockCount =
+        (tileCount + summariesPerBlock - 1) / summariesPerBlock;
+    const size_t lineCount = outputCount / scanLength;
+    if (lineCount > std::numeric_limits<size_t>::max() / tileCount)
+        AF_ERROR("Metal scan-by-key scratch size overflow", AF_ERR_SIZE);
+    const size_t partialCount = lineCount * tileCount;
+    if (lineCount > std::numeric_limits<size_t>::max() / blockCount)
+        AF_ERROR("Metal scan-by-key block scratch size overflow", AF_ERR_SIZE);
+    const size_t blockPartialCount = lineCount * blockCount;
+    if (partialCount > std::numeric_limits<size_t>::max() / keyBytes ||
+        partialCount > std::numeric_limits<size_t>::max() / inputBytes ||
+        partialCount > std::numeric_limits<size_t>::max() /
+                           sizeof(uint32_t) ||
+        blockPartialCount >
+            std::numeric_limits<size_t>::max() / keyBytes ||
+        blockPartialCount >
+            std::numeric_limits<size_t>::max() / inputBytes ||
+        blockPartialCount >
+            std::numeric_limits<size_t>::max() / sizeof(uint32_t))
+        AF_ERROR("Metal scan-by-key scratch size overflow", AF_ERR_SIZE);
+    if (tileCount > std::numeric_limits<uint32_t>::max() ||
+        blockCount > std::numeric_limits<uint32_t>::max() ||
+        lineCount > std::numeric_limits<uint32_t>::max())
+        AF_ERROR("Metal scan-by-key dispatch exceeds the supported grid size",
+                 AF_ERR_SIZE);
+    const size_t keyScratchBytes = partialCount * keyBytes;
+    const size_t valueScratchBytes = partialCount * inputBytes;
+    const size_t metadataBytes = partialCount * sizeof(uint32_t);
+    const size_t blockKeyBytes = blockPartialCount * keyBytes;
+    const size_t blockValueBytes = blockPartialCount * inputBytes;
+    const size_t blockMetadataBytes = blockPartialCount * sizeof(uint32_t);
+    auto firstKeys = NS::TransferPtr(metalDevice()->newBuffer(
+        keyScratchBytes, MTL::ResourceStorageModePrivate));
+    auto lastKeys = NS::TransferPtr(metalDevice()->newBuffer(
+        keyScratchBytes, MTL::ResourceStorageModePrivate));
+    auto trailingValues = NS::TransferPtr(metalDevice()->newBuffer(
+        valueScratchBytes, MTL::ResourceStorageModePrivate));
+    auto leadingLengths = NS::TransferPtr(metalDevice()->newBuffer(
+        metadataBytes, MTL::ResourceStorageModePrivate));
+    auto summaryFlags = NS::TransferPtr(metalDevice()->newBuffer(
+        metadataBytes, MTL::ResourceStorageModePrivate));
+    auto prefixFirstKeys = NS::TransferPtr(metalDevice()->newBuffer(
+        keyScratchBytes, MTL::ResourceStorageModePrivate));
+    auto prefixLastKeys = NS::TransferPtr(metalDevice()->newBuffer(
+        keyScratchBytes, MTL::ResourceStorageModePrivate));
+    auto prefixTrailingValues = NS::TransferPtr(metalDevice()->newBuffer(
+        valueScratchBytes, MTL::ResourceStorageModePrivate));
+    auto prefixLeadingLengths = NS::TransferPtr(metalDevice()->newBuffer(
+        metadataBytes, MTL::ResourceStorageModePrivate));
+    auto prefixFlags = NS::TransferPtr(metalDevice()->newBuffer(
+        metadataBytes, MTL::ResourceStorageModePrivate));
+    auto blockFirstKeys = NS::TransferPtr(metalDevice()->newBuffer(
+        blockKeyBytes, MTL::ResourceStorageModePrivate));
+    auto blockLastKeys = NS::TransferPtr(metalDevice()->newBuffer(
+        blockKeyBytes, MTL::ResourceStorageModePrivate));
+    auto blockTrailingValues = NS::TransferPtr(metalDevice()->newBuffer(
+        blockValueBytes, MTL::ResourceStorageModePrivate));
+    auto blockLeadingLengths = NS::TransferPtr(metalDevice()->newBuffer(
+        blockMetadataBytes, MTL::ResourceStorageModePrivate));
+    auto blockFlags = NS::TransferPtr(metalDevice()->newBuffer(
+        blockMetadataBytes, MTL::ResourceStorageModePrivate));
+    if (!firstKeys || !lastKeys || !trailingValues || !leadingLengths ||
+        !summaryFlags || !prefixFirstKeys || !prefixLastKeys ||
+        !prefixTrailingValues || !prefixLeadingLengths || !prefixFlags ||
+        !blockFirstKeys || !blockLastKeys || !blockTrailingValues ||
+        !blockLeadingLengths || !blockFlags)
+        AF_ERROR("Could not allocate Metal scan-by-key scratch",
+                 AF_ERR_NO_MEM);
+    ScanByKeyTotalsParams totalsParams{tileCount, blockCount, operation};
+
+    auto commandBuffer =
+        NS::RetainPtr(metalCommandQueue()->commandBuffer());
+    auto encoder = commandBuffer
+                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
+                       : nullptr;
+    if (!commandBuffer || !encoder)
+        AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
+    encoder->setComputePipelineState(tilePipeline);
+    encoder->setBuffer(keys.buffer, keys.offset, 0);
+    encoder->setBuffer(input.buffer, input.offset, 1);
+    encoder->setBuffer(output.buffer, output.offset, 2);
+    encoder->setBuffer(firstKeys.get(), 0, 3);
+    encoder->setBuffer(lastKeys.get(), 0, 4);
+    encoder->setBuffer(trailingValues.get(), 0, 5);
+    encoder->setBuffer(leadingLengths.get(), 0, 6);
+    encoder->setBuffer(summaryFlags.get(), 0, 7);
+    encoder->setBytes(&params, sizeof(params), 8);
+    encoder->dispatchThreadgroups(MTL::Size(tileCount, lineCount, 1),
+                                  MTL::Size(threadgroupSize, 1, 1));
+    encoder->memoryBarrier(MTL::BarrierScopeBuffers);
+
+    std::array<MTL::Buffer*, 5> originalSummaries{
+        firstKeys.get(), lastKeys.get(), trailingValues.get(),
+        leadingLengths.get(), summaryFlags.get()};
+    std::array<MTL::Buffer*, 5> prefixSummaries{
+        prefixFirstKeys.get(), prefixLastKeys.get(), prefixTrailingValues.get(),
+        prefixLeadingLengths.get(), prefixFlags.get()};
+    std::array<MTL::Buffer*, 5> blockSummaries{
+        blockFirstKeys.get(), blockLastKeys.get(), blockTrailingValues.get(),
+        blockLeadingLengths.get(), blockFlags.get()};
+
+    encoder->setComputePipelineState(totalsPipeline);
+    for (size_t i = 0; i < 5; ++i) {
+        encoder->setBuffer(originalSummaries[i], 0, i);
+        encoder->setBuffer(prefixSummaries[i], 0, i + 5);
+        encoder->setBuffer(blockSummaries[i], 0, i + 10);
+    }
+    encoder->setBytes(&totalsParams, sizeof(totalsParams), 15);
+    encoder->dispatchThreadgroups(MTL::Size(blockCount, lineCount, 1),
+                                  MTL::Size(threadgroupSize, 1, 1));
+    encoder->memoryBarrier(MTL::BarrierScopeBuffers);
+
+    encoder->setComputePipelineState(applyPipeline);
+    encoder->setBuffer(output.buffer, output.offset, 0);
+    for (size_t i = 0; i < 5; ++i) {
+        encoder->setBuffer(originalSummaries[i], 0, i + 1);
+        encoder->setBuffer(prefixSummaries[i], 0, i + 6);
+        encoder->setBuffer(blockSummaries[i], 0, i + 11);
+    }
+    encoder->setBytes(&totalsParams, sizeof(totalsParams), 16);
+    encoder->setBytes(&params, sizeof(params), 17);
+    encoder->dispatchThreadgroups(MTL::Size(tileCount, lineCount, 1),
+                                  MTL::Size(threadgroupSize, 1, 1));
+    encoder->endEncoding();
+
+    std::array<MTL::Buffer*, 15> scratchBuffers{
+        firstKeys.get(),          lastKeys.get(),          trailingValues.get(),
+        leadingLengths.get(),     summaryFlags.get(),      prefixFirstKeys.get(),
+        prefixLastKeys.get(),     prefixTrailingValues.get(),
+        prefixLeadingLengths.get(), prefixFlags.get(),     blockFirstKeys.get(),
+        blockLastKeys.get(),      blockTrailingValues.get(),
+        blockLeadingLengths.get(), blockFlags.get()};
+    std::array<std::shared_ptr<MTL::Buffer>, 15> scratchLifetimes;
+    for (size_t i = 0; i < scratchBuffers.size(); ++i) {
+        scratchBuffers[i]->retain();
+        scratchLifetimes[i] = std::shared_ptr<MTL::Buffer>(
+            scratchBuffers[i], [](MTL::Buffer* buffer) { buffer->release(); });
+    }
+    commandBuffer->addCompletedHandler(
+        [lifetimes = std::move(scratchLifetimes)](MTL::CommandBuffer*) {
+            static_cast<void>(lifetimes);
+        });
+    submitCommandBuffer(commandBuffer.get());
+    if (commandBuffer->status() == MTL::CommandBufferStatusError) {
+        const std::string message =
+            metalErrorDescription(commandBuffer->error(),
+                                  "Metal scan-by-key dispatch failed");
+        AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
+    }
 }
 
 bool supportsMetalMean(const af_dtype inputType,
@@ -714,9 +1057,85 @@ void launchMetalMean(BufferParam output, const size_t outputBytes,
     }
     params.dimension = static_cast<uint32_t>(dimension);
     params.reduceAll = reduceAll;
-    launchSingleInputKernel(output, outputBytes, outputDims, input, inputBytes,
-                            &params, sizeof(params),
-                            meanFunctionName(inputType, outputType), "mean");
+    const size_t outputCount = static_cast<size_t>(outputDims.elements());
+    const size_t reductionLength = static_cast<size_t>(
+        reduceAll ? inputDims.elements() : inputDims[dimension]);
+    constexpr size_t chunkSize = 4096;
+    constexpr size_t threadgroupSize = 256;
+    if (outputCount == 0) return;
+    UNUSED(outputBytes);
+    UNUSED(inputBytes);
+
+    const char* baseName = meanFunctionName(inputType, outputType);
+    if (!baseName)
+        AF_ERROR("Mean type is not supported by Metal", AF_ERR_NOT_SUPPORTED);
+    const std::string partialName = std::string(baseName) + "_partial";
+    const std::string finalName = std::string(baseName) + "_final";
+    auto* partialPipeline = metalPipeline(partialName.c_str());
+    auto* finalPipeline = metalPipeline(finalName.c_str());
+    const size_t chunkCount =
+        std::max<size_t>((reductionLength + chunkSize - 1) / chunkSize, 1);
+    if (outputCount > std::numeric_limits<size_t>::max() / chunkCount)
+        AF_ERROR("Metal mean scratch size overflow", AF_ERR_SIZE);
+    const size_t partialCount = outputCount * chunkCount;
+    if (partialCount > std::numeric_limits<size_t>::max() / sizeof(uint64_t))
+        AF_ERROR("Metal mean scratch size overflow", AF_ERR_SIZE);
+    const size_t partialBytes = partialCount * sizeof(uint64_t);
+    const size_t groupCount = partialCount;
+    if (groupCount > std::numeric_limits<uint32_t>::max() ||
+        outputCount > std::numeric_limits<uint32_t>::max())
+        AF_ERROR("Metal mean dispatch exceeds the supported grid size",
+                 AF_ERR_SIZE);
+    auto partials = NS::TransferPtr(metalDevice()->newBuffer(
+        partialBytes, MTL::ResourceStorageModePrivate));
+    auto partialCorrections = NS::TransferPtr(metalDevice()->newBuffer(
+        partialBytes, MTL::ResourceStorageModePrivate));
+    if (!partials || !partialCorrections)
+        AF_ERROR("Could not allocate Metal mean scratch", AF_ERR_NO_MEM);
+
+    auto commandBuffer =
+        NS::RetainPtr(metalCommandQueue()->commandBuffer());
+    auto encoder = commandBuffer
+                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
+                       : nullptr;
+    if (!commandBuffer || !encoder)
+        AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
+    encoder->setComputePipelineState(partialPipeline);
+    encoder->setBuffer(input.buffer, input.offset, 0);
+    encoder->setBuffer(partials.get(), 0, 1);
+    encoder->setBuffer(partialCorrections.get(), 0, 2);
+    encoder->setBytes(&params, sizeof(params), 3);
+    encoder->dispatchThreadgroups(MTL::Size(groupCount, 1, 1),
+                                  MTL::Size(threadgroupSize, 1, 1));
+    encoder->memoryBarrier(MTL::BarrierScopeBuffers);
+    encoder->setComputePipelineState(finalPipeline);
+    encoder->setBuffer(partials.get(), 0, 0);
+    encoder->setBuffer(partialCorrections.get(), 0, 1);
+    encoder->setBuffer(output.buffer, output.offset, 2);
+    encoder->setBytes(&params, sizeof(params), 3);
+    encoder->dispatchThreadgroups(MTL::Size(outputCount, 1, 1),
+                                  MTL::Size(threadgroupSize, 1, 1));
+    encoder->endEncoding();
+
+    auto partialLifetime = std::shared_ptr<MTL::Buffer>(
+        partials.get(), [](MTL::Buffer* buffer) { buffer->release(); });
+    auto correctionLifetime = std::shared_ptr<MTL::Buffer>(
+        partialCorrections.get(),
+        [](MTL::Buffer* buffer) { buffer->release(); });
+    partials->retain();
+    partialCorrections->retain();
+    commandBuffer->addCompletedHandler(
+        [values = std::move(partialLifetime),
+         corrections = std::move(correctionLifetime)](MTL::CommandBuffer*) {
+            static_cast<void>(values);
+            static_cast<void>(corrections);
+        });
+    submitCommandBuffer(commandBuffer.get());
+    if (commandBuffer->status() == MTL::CommandBufferStatusError) {
+        const std::string message = metalErrorDescription(
+            commandBuffer->error(), "Metal mean dispatch failed");
+        AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
+    }
 }
 
 void launchMetalMeanWeighted(
@@ -738,10 +1157,110 @@ void launchMetalMeanWeighted(
     }
     params.dimension = static_cast<uint32_t>(dimension);
     params.reduceAll = reduceAll;
-    launchTwoInputKernel(
-        output, outputBytes, input, inputBytes, weights, weightBytes, &params,
-        sizeof(params), static_cast<size_t>(outputDims.elements()),
-        meanWeightedFunctionName(valueType, weightType), "weighted mean");
+    const size_t outputCount = static_cast<size_t>(outputDims.elements());
+    const size_t reductionLength = static_cast<size_t>(
+        reduceAll ? inputDims.elements() : inputDims[dimension]);
+    constexpr size_t chunkSize = 4096;
+    constexpr size_t threadgroupSize = 256;
+    if (outputCount == 0) return;
+    UNUSED(outputBytes);
+    UNUSED(inputBytes);
+    UNUSED(weightBytes);
+
+    const char* baseName = meanWeightedFunctionName(valueType, weightType);
+    if (!baseName)
+        AF_ERROR("Weighted mean type is not supported by Metal",
+                 AF_ERR_NOT_SUPPORTED);
+    const std::string partialName = std::string(baseName) + "_partial";
+    const std::string finalName = std::string(baseName) + "_final";
+    auto* partialPipeline = metalPipeline(partialName.c_str());
+    auto* finalPipeline = metalPipeline(finalName.c_str());
+    const size_t chunkCount =
+        std::max<size_t>((reductionLength + chunkSize - 1) / chunkSize, 1);
+    if (outputCount > std::numeric_limits<size_t>::max() / chunkCount)
+        AF_ERROR("Metal weighted-mean scratch size overflow", AF_ERR_SIZE);
+    const size_t partialCount = outputCount * chunkCount;
+    if (partialCount > std::numeric_limits<size_t>::max() / sizeof(uint64_t) ||
+        partialCount > std::numeric_limits<size_t>::max() / sizeof(float))
+        AF_ERROR("Metal weighted-mean scratch size overflow", AF_ERR_SIZE);
+    const size_t groupCount = partialCount;
+    if (groupCount > std::numeric_limits<uint32_t>::max() ||
+        outputCount > std::numeric_limits<uint32_t>::max())
+        AF_ERROR("Metal weighted-mean dispatch exceeds the supported grid size",
+                 AF_ERR_SIZE);
+    auto partialValues = NS::TransferPtr(metalDevice()->newBuffer(
+        partialCount * sizeof(uint64_t), MTL::ResourceStorageModePrivate));
+    auto partialValueCorrections = NS::TransferPtr(metalDevice()->newBuffer(
+        partialCount * sizeof(uint64_t), MTL::ResourceStorageModePrivate));
+    auto partialWeights = NS::TransferPtr(metalDevice()->newBuffer(
+        partialCount * sizeof(float), MTL::ResourceStorageModePrivate));
+    auto partialWeightCorrections = NS::TransferPtr(metalDevice()->newBuffer(
+        partialCount * sizeof(float), MTL::ResourceStorageModePrivate));
+    if (!partialValues || !partialValueCorrections || !partialWeights ||
+        !partialWeightCorrections)
+        AF_ERROR("Could not allocate Metal weighted-mean scratch",
+                 AF_ERR_NO_MEM);
+
+    auto commandBuffer =
+        NS::RetainPtr(metalCommandQueue()->commandBuffer());
+    auto encoder = commandBuffer
+                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
+                       : nullptr;
+    if (!commandBuffer || !encoder)
+        AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
+    encoder->setComputePipelineState(partialPipeline);
+    encoder->setBuffer(input.buffer, input.offset, 0);
+    encoder->setBuffer(weights.buffer, weights.offset, 1);
+    encoder->setBuffer(partialValues.get(), 0, 2);
+    encoder->setBuffer(partialValueCorrections.get(), 0, 3);
+    encoder->setBuffer(partialWeights.get(), 0, 4);
+    encoder->setBuffer(partialWeightCorrections.get(), 0, 5);
+    encoder->setBytes(&params, sizeof(params), 6);
+    encoder->dispatchThreadgroups(MTL::Size(groupCount, 1, 1),
+                                  MTL::Size(threadgroupSize, 1, 1));
+    encoder->memoryBarrier(MTL::BarrierScopeBuffers);
+    encoder->setComputePipelineState(finalPipeline);
+    encoder->setBuffer(partialValues.get(), 0, 0);
+    encoder->setBuffer(partialValueCorrections.get(), 0, 1);
+    encoder->setBuffer(partialWeights.get(), 0, 2);
+    encoder->setBuffer(partialWeightCorrections.get(), 0, 3);
+    encoder->setBuffer(output.buffer, output.offset, 4);
+    encoder->setBytes(&params, sizeof(params), 5);
+    encoder->dispatchThreadgroups(MTL::Size(outputCount, 1, 1),
+                                  MTL::Size(threadgroupSize, 1, 1));
+    encoder->endEncoding();
+
+    auto valuesLifetime = std::shared_ptr<MTL::Buffer>(
+        partialValues.get(), [](MTL::Buffer* buffer) { buffer->release(); });
+    auto weightsLifetime = std::shared_ptr<MTL::Buffer>(
+        partialWeights.get(), [](MTL::Buffer* buffer) { buffer->release(); });
+    auto valueCorrectionsLifetime = std::shared_ptr<MTL::Buffer>(
+        partialValueCorrections.get(),
+        [](MTL::Buffer* buffer) { buffer->release(); });
+    auto weightCorrectionsLifetime = std::shared_ptr<MTL::Buffer>(
+        partialWeightCorrections.get(),
+        [](MTL::Buffer* buffer) { buffer->release(); });
+    partialValues->retain();
+    partialValueCorrections->retain();
+    partialWeights->retain();
+    partialWeightCorrections->retain();
+    commandBuffer->addCompletedHandler(
+        [values = std::move(valuesLifetime),
+         weights = std::move(weightsLifetime),
+         valueCorrections = std::move(valueCorrectionsLifetime),
+         weightCorrections = std::move(weightCorrectionsLifetime)](
+            MTL::CommandBuffer*) {
+            static_cast<void>(values);
+            static_cast<void>(weights);
+            static_cast<void>(valueCorrections);
+            static_cast<void>(weightCorrections);
+        });
+    submitCommandBuffer(commandBuffer.get());
+    if (commandBuffer->status() == MTL::CommandBufferStatusError) {
+        const std::string message = metalErrorDescription(
+            commandBuffer->error(), "Metal weighted-mean dispatch failed");
+        AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
+    }
 }
 
 bool supportsMetalApprox(const af_dtype valueType,
@@ -855,28 +1374,159 @@ void launchMetalReduce(
     p.reduceAll = reduceAll;
     p.changeNan = changeNan;
     p.nanValue  = static_cast<float>(nanValue);
-    launchSingleInputKernel(output, outputBytes, outputDims, input, inputBytes,
-                            &p, sizeof(p),
-                            reduceFunctionName(inputType, outputType),
-                            "reduction");
+
+    const size_t outputCount = static_cast<size_t>(outputDims.elements());
+    const size_t reductionLength = static_cast<size_t>(
+        reduceAll ? inputDims.elements() : inputDims[dimension]);
+    constexpr size_t chunkSize = 256;
+    if (outputCount == 0) return;
+
+    const char* baseName = reduceFunctionName(inputType, outputType);
+    if (!baseName)
+        AF_ERROR("Reduction type is not supported by Metal", AF_ERR_NOT_SUPPORTED);
+    if (!reduceAll && reductionLength <= chunkSize &&
+        outputCount <= std::numeric_limits<uint32_t>::max()) {
+        const bool simdOp = operation == reduceOperation<af_add_t>() ||
+                            operation == reduceOperation<af_min_t>() ||
+                            operation == reduceOperation<af_max_t>();
+        if (simdOp && inputType == f32 && outputType == f32 && dimension == 0 &&
+            inputStrides[0] == 1 && inputDims[2] == 1 && inputDims[3] == 1 &&
+            reductionLength >= 128 &&
+            outputCount <= std::numeric_limits<uint32_t>::max() / 32 &&
+            metalDevice()->supportsFamily(MTL::GPUFamilyApple7)) {
+            launchSingleInputKernel(output, outputBytes, af::dim4(outputCount * 32),
+                                    input, inputBytes, &p, sizeof(p),
+                                    "reduce_float_simd", "SIMD reduction");
+            return;
+        }
+        const std::string name = std::string(baseName) + "_short";
+        launchSingleInputKernel(output, outputBytes, outputDims, input,
+                                inputBytes, &p, sizeof(p), name.c_str(),
+                                "short reduction");
+        return;
+    }
+    const std::string partialName = std::string(baseName) + "_partial";
+    const std::string finalName = std::string(baseName) + "_final";
+    auto* partialPipeline = metalPipeline(partialName.c_str());
+    auto* finalPipeline = metalPipeline(finalName.c_str());
+
+    const size_t chunkCount =
+        std::max<size_t>((reductionLength + chunkSize - 1) / chunkSize, 1);
+    if (outputCount > std::numeric_limits<size_t>::max() / chunkCount)
+        AF_ERROR("Metal reduction scratch size overflow", AF_ERR_SIZE);
+    const size_t partialCount = outputCount * chunkCount;
+    // The largest accumulator used by any Metal reduction mapping is 8 bytes.
+    if (partialCount > std::numeric_limits<size_t>::max() / sizeof(uint64_t))
+        AF_ERROR("Metal reduction scratch size overflow", AF_ERR_SIZE);
+    const size_t partialBytes = partialCount * sizeof(uint64_t);
+    const size_t groupCount = outputCount * chunkCount;
+    if (groupCount > std::numeric_limits<uint32_t>::max() ||
+        outputCount > std::numeric_limits<uint32_t>::max())
+        AF_ERROR("Metal reduction dispatch exceeds the supported grid size",
+                 AF_ERR_SIZE);
+    auto partials = NS::TransferPtr(metalDevice()->newBuffer(
+        partialBytes, MTL::ResourceStorageModePrivate));
+    if (!partials)
+        AF_ERROR("Could not allocate Metal reduction scratch", AF_ERR_NO_MEM);
+    auto commandBuffer =
+        NS::RetainPtr(metalCommandQueue()->commandBuffer());
+    auto encoder = commandBuffer
+                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
+                       : nullptr;
+    if (!commandBuffer || !encoder)
+        AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
+
+    encoder->setComputePipelineState(partialPipeline);
+    encoder->setBuffer(input.buffer, input.offset, 0);
+    encoder->setBuffer(partials.get(), 0, 1);
+    encoder->setBytes(&p, sizeof(p), 2);
+    encoder->dispatchThreadgroups(MTL::Size(chunkCount, outputCount, 1),
+                                  MTL::Size(chunkSize, 1, 1));
+    encoder->memoryBarrier(MTL::BarrierScopeBuffers);
+
+    encoder->setComputePipelineState(finalPipeline);
+    encoder->setBuffer(partials.get(), 0, 0);
+    encoder->setBuffer(output.buffer, output.offset, 1);
+    encoder->setBytes(&p, sizeof(p), 2);
+    encoder->dispatchThreadgroups(MTL::Size(outputCount, 1, 1),
+                                  MTL::Size(chunkSize, 1, 1));
+    encoder->endEncoding();
+
+    auto partialLifetime = std::shared_ptr<MTL::Buffer>(
+        partials.get(), [](MTL::Buffer* buffer) { buffer->release(); });
+    partials->retain();
+    commandBuffer->addCompletedHandler(
+        [lifetime = std::move(partialLifetime)](MTL::CommandBuffer*) {
+            static_cast<void>(lifetime);
+        });
+    submitCommandBuffer(commandBuffer.get());
+    if (commandBuffer->status() == MTL::CommandBufferStatusError) {
+        const std::string message = metalErrorDescription(
+            commandBuffer->error(), "Metal reduction dispatch failed");
+        AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
+    }
 }
 
 void launchMetalReduceByKeyCompact(
-    BufferParam outputKeys, const size_t outputBytes, BufferParam count,
-    BufferParam inputKeys, const size_t inputBytes, const af::dim4& keyDims,
-    const af::dim4& keyStrides, const af_dtype keyType) {
+    BufferParam outputKeys, BufferParam offsets, BufferParam inputKeys,
+    const af::dim4& keyDims, const af::dim4& keyStrides, const af_dtype keyType) {
     ReduceByKeyCompactParams p{};
-    p.length      = static_cast<uint64_t>(keyDims[0]);
-    p.inputStride = static_cast<int64_t>(keyStrides[0]);
-    launchInputTwoOutputKernel(
-        outputKeys, count, outputBytes, inputKeys, inputBytes, 1, &p, sizeof(p),
-        reduceByKeyCompactFunctionName(keyType), "reduce-by-key compaction");
+    p.length = keyDims[0];
+    p.inputStride = keyStrides[0];
+    launchInputTwoOutputKernel(outputKeys, offsets, p.length * sizeof(uint32_t),
+                               inputKeys, sizeof(uint32_t), 1, &p, sizeof(p),
+                               reduceByKeyCompactFunctionName(keyType),
+                               "reduce-by-key compact");
+}
+
+void launchCompact(BufferParam input, BufferParam counts, BufferParam output,
+                   BufferParam offsets, dim_t length, dim_t stride,
+                   af_dtype type, CompactMode mode, bool scatter) {
+    const char* name = nullptr;
+    switch (type) {
+        case f32: name = "compact_float"; break;
+        case c32: name = "compact_cfloat"; break;
+        case s32: name = "compact_int"; break;
+        case u32: name = "compact_uint"; break;
+        case s64: name = "compact_long"; break;
+        case u64: name = "compact_ulong"; break;
+        case s16: name = "compact_short"; break;
+        case u16: name = "compact_ushort"; break;
+        case b8:
+        case s8: name = "compact_char"; break;
+        case u8: name = "compact_uchar"; break;
+        default: AF_ERROR("Unsupported Metal compaction type", AF_ERR_TYPE);
+    }
+    struct {
+        uint64_t length;
+        int64_t stride;
+        CompactMode mode;
+        uint32_t scatter;
+    } p{static_cast<uint64_t>(length), stride, mode, scatter};
+    auto* pipeline = metalPipeline(name);
+    auto command = NS::RetainPtr(metalCommandQueue()->commandBuffer());
+    auto encoder = command ? NS::RetainPtr(command->computeCommandEncoder()) : nullptr;
+    if (!encoder) AF_ERROR("Could not encode Metal compaction", AF_ERR_RUNTIME);
+    encoder->setComputePipelineState(pipeline);
+    encoder->setBuffer(input.buffer, input.offset, 0);
+    encoder->setBuffer(counts.buffer, counts.offset, 1);
+    // Unused output bindings are ignored by the count pass.
+    if (!output.buffer) output = counts;
+    if (!offsets.buffer) offsets = counts;
+    encoder->setBuffer(output.buffer, output.offset, 2);
+    encoder->setBuffer(offsets.buffer, offsets.offset, 3);
+    encoder->setBytes(&p, sizeof(p), 4);
+    encoder->dispatchThreadgroups(
+        MTL::Size((length + compactBlock - 1) / compactBlock, 1, 1),
+        MTL::Size(256, 1, 1));
+    encoder->endEncoding();
+    submitCommandBuffer(command.get());
 }
 
 void launchMetalReduceByKey(
     BufferParam output, const size_t outputBytes,
     const af::dim4& outputDims, const af::dim4& outputStrides,
-    BufferParam keys, const size_t keyBytes, const af::dim4& keyStrides,
+    BufferParam offsets,
     BufferParam input, const size_t inputBytes, const af::dim4& inputDims,
     const af::dim4& inputStrides, const int dimension,
     const uint32_t operation, const int nReduced, const bool changeNan,
@@ -889,7 +1539,6 @@ void launchMetalReduceByKey(
         p.inputDims[i]     = static_cast<uint64_t>(inputDims[i]);
         p.inputStrides[i]  = static_cast<int64_t>(inputStrides[i]);
     }
-    p.keyStride = static_cast<int64_t>(keyStrides[0]);
     p.dimension = static_cast<uint32_t>(dimension);
     p.operation = operation;
     p.nReduced  = static_cast<uint32_t>(nReduced);
@@ -898,10 +1547,44 @@ void launchMetalReduceByKey(
     const size_t slices =
         static_cast<size_t>(outputDims.elements()) /
         static_cast<size_t>(std::max(nReduced, 1));
-    launchTwoInputKernel(
-        output, outputBytes, keys, keyBytes, input, inputBytes, &p, sizeof(p),
-        slices, reduceByKeyFunctionName(keyType, inputType, outputType),
-        "reduce-by-key");
+    if (!nReduced || !slices) return;
+    if (slices > std::numeric_limits<uint32_t>::max() /
+                     static_cast<size_t>(nReduced))
+        AF_ERROR("Metal reduce-by-key grid exceeds supported size", AF_ERR_SIZE);
+    const char* name = reduceByKeyFunctionName(keyType, inputType, outputType);
+    if (!name) AF_ERROR("Unsupported Metal reduce-by-key type", AF_ERR_NOT_SUPPORTED);
+    const bool shortRuns = static_cast<uint64_t>(nReduced) * 32 >=
+                           static_cast<uint64_t>(inputDims[dimension]);
+    p.parallel = !shortRuns;
+    if (shortRuns) {
+        launchTwoInputKernel(output, outputBytes, offsets, sizeof(uint32_t), input,
+                             inputBytes, &p, sizeof(p), slices * nReduced,
+                             name, "reduce-by-key");
+        return;
+    }
+    auto* pipeline = metalPipeline(name);
+    if (pipeline->maxTotalThreadsPerThreadgroup() < 256)
+        AF_ERROR("Metal reduce-by-key requires 256 threads", AF_ERR_NOT_SUPPORTED);
+    auto commandBuffer = NS::RetainPtr(metalCommandQueue()->commandBuffer());
+    auto encoder = commandBuffer
+                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
+                       : nullptr;
+    if (!commandBuffer || !encoder)
+        AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
+    encoder->setComputePipelineState(pipeline);
+    encoder->setBuffer(offsets.buffer, offsets.offset, 0);
+    encoder->setBuffer(input.buffer, input.offset, 1);
+    encoder->setBuffer(output.buffer, output.offset, 2);
+    encoder->setBytes(&p, sizeof(p), 3);
+    encoder->dispatchThreadgroups(MTL::Size(slices * nReduced, 1, 1),
+                                  MTL::Size(256, 1, 1));
+    encoder->endEncoding();
+    submitCommandBuffer(commandBuffer.get());
+    if (commandBuffer->status() == MTL::CommandBufferStatusError) {
+        const std::string message = metalErrorDescription(
+            commandBuffer->error(), "Metal reduce-by-key dispatch failed");
+        AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
+    }
 }
 
 bool supportsMetalIReduce(const af_dtype type) noexcept {
@@ -920,10 +1603,88 @@ void launchMetalIReduceAll(BufferParam output, size_t outputBytes,
         p.inputStrides[i] = static_cast<uint64_t>(inputStrides[i]);
     }
     p.isMax = isMax;
-    launchInputTwoOutputKernel(
-        output, locations, outputBytes, input, inputBytes, 1, &p, sizeof(p),
-        ireduceAllFunctionName(type), "all indexed reduction");
     UNUSED(locationsBytes);
+    const size_t inputCount = static_cast<size_t>(inputDims.elements());
+    constexpr size_t chunkSize = 256;
+    UNUSED(outputBytes);
+    UNUSED(inputBytes);
+
+    const char* baseName = ireduceAllFunctionName(type);
+    if (!baseName)
+        AF_ERROR("Indexed reduction type is not supported by Metal",
+                 AF_ERR_NOT_SUPPORTED);
+    const std::string partialName = std::string(baseName) + "_partial";
+    const std::string finalName = std::string(baseName) + "_final";
+    auto* partialPipeline = metalPipeline(partialName.c_str());
+    auto* finalPipeline = metalPipeline(finalName.c_str());
+    const size_t chunkCount =
+        std::max<size_t>((inputCount + chunkSize - 1) / chunkSize, 1);
+    if (chunkCount > std::numeric_limits<uint32_t>::max())
+        AF_ERROR("Metal indexed-reduction dispatch exceeds the supported grid size",
+                 AF_ERR_SIZE);
+    if (chunkCount > std::numeric_limits<size_t>::max() / sizeof(uint64_t))
+        AF_ERROR("Metal indexed-reduction scratch size overflow", AF_ERR_SIZE);
+    auto partialValues = NS::TransferPtr(metalDevice()->newBuffer(
+        chunkCount * sizeof(uint64_t), MTL::ResourceStorageModePrivate));
+    auto partialIndices = NS::TransferPtr(metalDevice()->newBuffer(
+        chunkCount * sizeof(uint32_t), MTL::ResourceStorageModePrivate));
+    auto partialValid = NS::TransferPtr(metalDevice()->newBuffer(
+        chunkCount * sizeof(uint32_t), MTL::ResourceStorageModePrivate));
+    if (!partialValues || !partialIndices || !partialValid)
+        AF_ERROR("Could not allocate Metal indexed-reduction scratch",
+                 AF_ERR_NO_MEM);
+
+    auto commandBuffer =
+        NS::RetainPtr(metalCommandQueue()->commandBuffer());
+    auto encoder = commandBuffer
+                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
+                       : nullptr;
+    if (!commandBuffer || !encoder)
+        AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
+    encoder->setComputePipelineState(partialPipeline);
+    encoder->setBuffer(input.buffer, input.offset, 0);
+    encoder->setBuffer(partialValues.get(), 0, 1);
+    encoder->setBuffer(partialIndices.get(), 0, 2);
+    encoder->setBuffer(partialValid.get(), 0, 3);
+    encoder->setBytes(&p, sizeof(p), 4);
+    encoder->dispatchThreadgroups(MTL::Size(chunkCount, 1, 1),
+                                  MTL::Size(chunkSize, 1, 1));
+    encoder->memoryBarrier(MTL::BarrierScopeBuffers);
+    encoder->setComputePipelineState(finalPipeline);
+    encoder->setBuffer(partialValues.get(), 0, 0);
+    encoder->setBuffer(partialIndices.get(), 0, 1);
+    encoder->setBuffer(partialValid.get(), 0, 2);
+    encoder->setBuffer(output.buffer, output.offset, 3);
+    encoder->setBuffer(locations.buffer, locations.offset, 4);
+    encoder->setBytes(&p, sizeof(p), 5);
+    encoder->dispatchThreadgroups(MTL::Size(1, 1, 1),
+                                  MTL::Size(chunkSize, 1, 1));
+    encoder->endEncoding();
+
+    auto valuesLifetime = std::shared_ptr<MTL::Buffer>(
+        partialValues.get(), [](MTL::Buffer* buffer) { buffer->release(); });
+    auto indicesLifetime = std::shared_ptr<MTL::Buffer>(
+        partialIndices.get(), [](MTL::Buffer* buffer) { buffer->release(); });
+    auto validLifetime = std::shared_ptr<MTL::Buffer>(
+        partialValid.get(), [](MTL::Buffer* buffer) { buffer->release(); });
+    partialValues->retain();
+    partialIndices->retain();
+    partialValid->retain();
+    commandBuffer->addCompletedHandler(
+        [values = std::move(valuesLifetime),
+         indices = std::move(indicesLifetime),
+         valid = std::move(validLifetime)](MTL::CommandBuffer*) {
+            static_cast<void>(values);
+            static_cast<void>(indices);
+            static_cast<void>(valid);
+        });
+    submitCommandBuffer(commandBuffer.get());
+    if (commandBuffer->status() == MTL::CommandBufferStatusError) {
+        const std::string message = metalErrorDescription(
+            commandBuffer->error(),
+            "Metal all-indexed reduction dispatch failed");
+        AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
+    }
 }
 
 void launchMetalIReduce(BufferParam output, size_t outputBytes,
@@ -942,10 +1703,47 @@ void launchMetalIReduce(BufferParam output, size_t outputBytes,
     }
     p.dimension = static_cast<uint32_t>(dimension);
     p.isMax     = isMax;
-    launchInputTwoOutputKernel(
-        output, locations, outputBytes, input, inputBytes,
-        static_cast<size_t>(outputDims.elements()), &p, sizeof(p),
-        ireduceFunctionName(type), "indexed reduction");
+    // A threadgroup cooperates on long reduction axes. Keep the scalar
+    // kernel for short axes to avoid threadgroup overhead.
+    const size_t outputCount = static_cast<size_t>(outputDims.elements());
+    if (inputDims[dimension] >= 1024 && outputCount && outputBytes) {
+        if (!input.buffer || !output.buffer || !locations.buffer)
+            AF_ERROR("Could not allocate Metal buffers", AF_ERR_NO_MEM);
+        if (outputCount > std::numeric_limits<uint32_t>::max())
+            AF_ERROR("Metal indexed-reduction dispatch exceeds the supported grid size",
+                     AF_ERR_SIZE);
+        const char* baseName = ireduceFunctionName(type);
+        if (!baseName)
+            AF_ERROR("Indexed reduction type is not supported by Metal",
+                     AF_ERR_NOT_SUPPORTED);
+        const std::string name = std::string(baseName) + "_parallel";
+        auto* pipeline = metalPipeline(name.c_str());
+        auto commandBuffer = NS::RetainPtr(metalCommandQueue()->commandBuffer());
+        auto encoder = commandBuffer
+                           ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
+                           : nullptr;
+        if (!commandBuffer || !encoder)
+            AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
+        encoder->setComputePipelineState(pipeline);
+        encoder->setBuffer(input.buffer, input.offset, 0);
+        encoder->setBuffer(output.buffer, output.offset, 1);
+        encoder->setBuffer(locations.buffer, locations.offset, 2);
+        encoder->setBytes(&p, sizeof(p), 3);
+        encoder->dispatchThreadgroups(MTL::Size(outputCount, 1, 1),
+                                      MTL::Size(256, 1, 1));
+        encoder->endEncoding();
+        submitCommandBuffer(commandBuffer.get());
+        if (commandBuffer->status() == MTL::CommandBufferStatusError) {
+            const std::string message = metalErrorDescription(
+                commandBuffer->error(), "Metal indexed reduction dispatch failed");
+            AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
+        }
+    } else {
+        launchInputTwoOutputKernel(
+            output, locations, outputBytes, input, inputBytes,
+            outputCount, &p, sizeof(p), ireduceFunctionName(type),
+            "indexed reduction");
+    }
     UNUSED(locationsBytes);
 }
 
@@ -985,9 +1783,11 @@ void launchMetalConvolve(
     BufferParam filter, const af::dim4& filterDims,
     const af::dim4& filterStrides, const AF_BATCH_KIND kind, const int rank,
     const bool expand, const af_dtype inputType, const af_dtype filterType) {
-    const char* functionName =
+    if (outputDims.elements() == 0) return;
+
+    const char* scalarFunctionName =
         convolveFunctionName(inputType, filterType, false);
-    if (!functionName) {
+    if (!scalarFunctionName) {
         AF_ERROR("Input type is not supported by the Metal convolution kernel",
                  AF_ERR_NOT_SUPPORTED);
     }
@@ -1008,6 +1808,23 @@ void launchMetalConvolve(
     p.expand    = expand;
     p.batchKind = static_cast<uint32_t>(kind);
 
+    // Keep the experiment tightly scoped: only unbatched f32 rank-2
+    // convolutions with 7x7 or 15x15 filters use the full-halo kernel.
+    const bool unitBatchDims = outputDims[2] == 1 && outputDims[3] == 1 &&
+                               signalDims[2] == 1 && signalDims[3] == 1 &&
+                               filterDims[2] == 1 && filterDims[3] == 1;
+    const bool supportedTileFilter = filterDims[0] == filterDims[1] &&
+                                     (filterDims[0] == 7 ||
+                                      filterDims[0] == 15);
+    const bool useTiledKernel = inputType == f32 && filterType == f32 &&
+                                rank == 2 && kind == AF_BATCH_NONE &&
+                                unitBatchDims && supportedTileFilter;
+    const char* functionName = scalarFunctionName;
+    if (useTiledKernel) {
+        functionName = filterDims[0] == 7 ? "convolve_float_tiled_7"
+                                          : "convolve_float_tiled_15";
+    }
+
     auto commandBuffer =
         NS::RetainPtr(metalCommandQueue()->commandBuffer());
     auto encoder = commandBuffer
@@ -1023,11 +1840,22 @@ void launchMetalConvolve(
     encoder->setBuffer(filter.buffer, filter.offset, 1);
     encoder->setBuffer(output.buffer, output.offset, 2);
     encoder->setBytes(&p, sizeof(p), 3);
-    const auto width = std::min<NS::UInteger>(
-        256, pipeline->maxTotalThreadsPerThreadgroup());
-    encoder->dispatchThreads(
-        MTL::Size(static_cast<NS::UInteger>(outputDims.elements()), 1, 1),
-        MTL::Size(width, 1, 1));
+    if (useTiledKernel) {
+        constexpr NS::UInteger tileWidth  = 8;
+        constexpr NS::UInteger tileHeight = 8;
+        const auto groupsX = static_cast<NS::UInteger>(
+            (outputDims[0] + tileWidth - 1) / tileWidth);
+        const auto groupsY = static_cast<NS::UInteger>(
+            (outputDims[1] + tileHeight - 1) / tileHeight);
+        encoder->dispatchThreadgroups(MTL::Size(groupsX, groupsY, 1),
+                                      MTL::Size(tileWidth, tileHeight, 1));
+    } else {
+        const auto width = std::min<NS::UInteger>(
+            256, pipeline->maxTotalThreadsPerThreadgroup());
+        encoder->dispatchThreads(
+            MTL::Size(static_cast<NS::UInteger>(outputDims.elements()), 1, 1),
+            MTL::Size(width, 1, 1));
+    }
     encoder->endEncoding();
     submitCommandBuffer(commandBuffer.get());
 }
@@ -1073,13 +1901,21 @@ void launchMetalSeparableConvolve(
     encoder->setComputePipelineState(pipeline);
 
     SeparableConvolveParams p{};
+    // Both passes consume a one-dimensional sequence, regardless of which
+    // axis stores the filter vector (Canny uses a 1-by-N row filter).
+    auto setFilter = [&](const af::dim4& dims, const af::dim4& strides) {
+        p.filterDims[0] = dims.elements();
+        p.filterStrides[0] = strides[0];
+        for (int d = 1; d < 4; ++d) {
+            if (dims[d] > 1) p.filterStrides[0] = strides[d];
+        }
+    };
+    setFilter(columnFilterDims, columnFilterStrides);
     for (int i = 0; i < 4; ++i) {
-        p.outputDims[i]    = static_cast<uint64_t>(tempDims[i]);
-        p.outputStrides[i] = static_cast<uint64_t>(tempStrides[i]);
-        p.signalDims[i]    = static_cast<uint64_t>(signalDims[i]);
-        p.signalStrides[i] = static_cast<uint64_t>(signalStrides[i]);
-        p.filterDims[i]    = static_cast<uint64_t>(columnFilterDims[i]);
-        p.filterStrides[i] = static_cast<uint64_t>(columnFilterStrides[i]);
+        p.outputDims[i]    = tempDims[i];
+        p.outputStrides[i] = tempStrides[i];
+        p.signalDims[i]    = signalDims[i];
+        p.signalStrides[i] = signalStrides[i];
     }
     p.convDim = 0;
     p.expand  = expand;
@@ -1094,31 +1930,14 @@ void launchMetalSeparableConvolve(
         MTL::Size(width, 1, 1));
     encoder->memoryBarrier(MTL::BarrierScopeBuffers);
 
-    p.outputDims[0]    = static_cast<uint64_t>(outputDims[0]);
-    p.outputDims[1]    = static_cast<uint64_t>(outputDims[1]);
-    p.outputDims[2]    = static_cast<uint64_t>(outputDims[2]);
-    p.outputDims[3]    = static_cast<uint64_t>(outputDims[3]);
-    p.outputStrides[0] = static_cast<uint64_t>(outputStrides[0]);
-    p.outputStrides[1] = static_cast<uint64_t>(outputStrides[1]);
-    p.outputStrides[2] = static_cast<uint64_t>(outputStrides[2]);
-    p.outputStrides[3] = static_cast<uint64_t>(outputStrides[3]);
-    p.signalDims[0]    = static_cast<uint64_t>(tempDims[0]);
-    p.signalDims[1]    = static_cast<uint64_t>(tempDims[1]);
-    p.signalDims[2]    = static_cast<uint64_t>(tempDims[2]);
-    p.signalDims[3]    = static_cast<uint64_t>(tempDims[3]);
-    p.signalStrides[0] = static_cast<uint64_t>(tempStrides[0]);
-    p.signalStrides[1] = static_cast<uint64_t>(tempStrides[1]);
-    p.signalStrides[2] = static_cast<uint64_t>(tempStrides[2]);
-    p.signalStrides[3] = static_cast<uint64_t>(tempStrides[3]);
-    p.filterDims[0]    = static_cast<uint64_t>(rowFilterDims[0]);
-    p.filterDims[1]    = static_cast<uint64_t>(rowFilterDims[1]);
-    p.filterDims[2]    = static_cast<uint64_t>(rowFilterDims[2]);
-    p.filterDims[3]    = static_cast<uint64_t>(rowFilterDims[3]);
-    p.filterStrides[0] = static_cast<uint64_t>(rowFilterStrides[0]);
-    p.filterStrides[1] = static_cast<uint64_t>(rowFilterStrides[1]);
-    p.filterStrides[2] = static_cast<uint64_t>(rowFilterStrides[2]);
-    p.filterStrides[3] = static_cast<uint64_t>(rowFilterStrides[3]);
-    p.convDim          = 1;
+    setFilter(rowFilterDims, rowFilterStrides);
+    for (int i = 0; i < 4; ++i) {
+        p.outputDims[i]    = outputDims[i];
+        p.outputStrides[i] = outputStrides[i];
+        p.signalDims[i]    = tempDims[i];
+        p.signalStrides[i] = tempStrides[i];
+    }
+    p.convDim = 1;
     encoder->setComputePipelineState(pipeline);
     encoder->setBuffer(temp.buffer, temp.offset, 0);
     encoder->setBuffer(rowFilter.buffer, rowFilter.offset, 1);
@@ -1209,6 +2028,14 @@ void launchMetalFast(
     const af_dtype inputType) {
     FastParams p{uint64_t(inputDims[0]), uint64_t(inputDims[1]), threshold,
                  arcLength, nonmax, maxFeatures, edge};
+    const size_t rows = static_cast<size_t>(inputDims[0]);
+    const size_t columns = static_cast<size_t>(inputDims[1]);
+    const size_t margin = 2 * static_cast<size_t>(edge);
+    if (rows <= margin || columns <= margin) {
+        *count = 0;
+        return;
+    }
+    const size_t candidateCount = (rows - margin) * (columns - margin);
     if (!input.buffer || !x.buffer || !y.buffer || !scores.buffer)
         AF_ERROR("Could not allocate Metal buffers", AF_ERR_NO_MEM);
     const char* functionName = fastFunctionName(inputType);
@@ -1238,7 +2065,10 @@ void launchMetalFast(
     encoder->setBuffer(countBuffer.get(), 0, 5);
     encoder->setBytes(&p, sizeof(p), 6);
     UNUSED(inputBytes);
-    encoder->dispatchThreads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
+    const auto width =
+        std::min<NS::UInteger>(256, pipeline->maxTotalThreadsPerThreadgroup());
+    encoder->dispatchThreads(MTL::Size(candidateCount, 1, 1),
+                             MTL::Size(width, 1, 1));
     encoder->endEncoding();
     submitCommandBuffer(commandBuffer.get());
     // Feature count is consumed immediately on the CPU.
@@ -1497,140 +2327,6 @@ void launchSusanNonMax(BufferParam xOutput, BufferParam yOutput,
     *count = *static_cast<uint32_t*>(countBuffer->contents());
 }
 
-bool supportsMetalSvd(const af_dtype type) noexcept {
-    return svdInitFunctionName(type) && svdStageFunctionName(type) &&
-           svdSortFunctionName(type) && svdFinalizeFunctionName(type);
-}
-
-void launchMetalSvd(BufferParam singularValues, const size_t singularBytes,
-                    BufferParam u, const size_t uBytes, BufferParam vt,
-                    const size_t vtBytes, BufferParam input,
-                    const size_t inputBytes, const af::dim4& inputDims,
-                    const af_dtype type) {
-    if (!supportsMetalSvd(type)) {
-        AF_ERROR("Input type is not supported by the Metal SVD kernel",
-                 AF_ERR_NOT_SUPPORTED);
-    }
-    if (!singularValues.buffer || !u.buffer || !vt.buffer || !input.buffer) {
-        AF_ERROR("Could not allocate Metal SVD buffers", AF_ERR_NO_MEM);
-    }
-
-    const uint32_t inputRows = uint32_t(inputDims[0]);
-    const uint32_t inputColumns = uint32_t(inputDims[1]);
-    const bool transpose = inputRows < inputColumns;
-    const uint32_t workRows = std::max(inputRows, inputColumns);
-    const uint32_t workColumns = std::min(inputRows, inputColumns);
-    const size_t elementBytes = type == c32 ? sizeof(float) * 2 : sizeof(float);
-    const size_t workBytes = size_t(workRows) * workColumns * elementBytes;
-    const size_t vectorBytes = size_t(workColumns) * workColumns * elementBytes;
-    auto work = NS::TransferPtr(metalDevice()->newBuffer(
-        workBytes, MTL::ResourceStorageModePrivate));
-    auto vectors = NS::TransferPtr(metalDevice()->newBuffer(
-        vectorBytes, MTL::ResourceStorageModePrivate));
-    if (!work || !vectors) {
-        AF_ERROR("Could not allocate Metal SVD workspace", AF_ERR_NO_MEM);
-    }
-
-    auto commandBuffer = NS::RetainPtr(metalCommandQueue()->commandBuffer());
-    if (!commandBuffer) {
-        AF_ERROR("Could not create a Metal command buffer", AF_ERR_RUNTIME);
-    }
-
-    SvdInitParams init{inputRows, inputColumns, workRows, workColumns,
-                       uint32_t(transpose)};
-    const size_t initElements =
-        std::max(size_t(workRows) * workColumns,
-                 size_t(workColumns) * workColumns);
-    auto initEncoder = NS::RetainPtr(commandBuffer->computeCommandEncoder());
-    if (!initEncoder) {
-        AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
-    }
-    auto* initPipeline = metalPipeline(svdInitFunctionName(type));
-    initEncoder->setComputePipelineState(initPipeline);
-    initEncoder->setBuffer(input.buffer, input.offset, 0);
-    initEncoder->setBuffer(work.get(), 0, 1);
-    initEncoder->setBuffer(vectors.get(), 0, 2);
-    initEncoder->setBytes(&init, sizeof(init), 3);
-    initEncoder->dispatchThreads(
-        MTL::Size(initElements, 1, 1),
-        MTL::Size(std::min<NS::UInteger>(
-                      256, initPipeline->maxTotalThreadsPerThreadgroup()),
-                  1, 1));
-    initEncoder->endEncoding();
-    UNUSED(inputBytes);
-
-    const uint32_t sweeps = 8;
-    for (uint32_t sweep = 0; sweep < sweeps; ++sweep) {
-        for (uint32_t stage = 0; stage + 1 < workColumns; ++stage) {
-            const auto* pipeline = metalPipeline(svdStageFunctionName(type));
-            const uint32_t threads = static_cast<uint32_t>(std::min<NS::UInteger>(
-                256, pipeline->maxTotalThreadsPerThreadgroup()));
-            SvdStageParams params{workRows, workColumns, stage, threads};
-            const uint32_t pairCount = workColumns / 2;
-            auto encoder =
-                NS::RetainPtr(commandBuffer->computeCommandEncoder());
-            if (!encoder) {
-                AF_ERROR("Could not create a Metal command encoder",
-                         AF_ERR_RUNTIME);
-            }
-            encoder->setComputePipelineState(pipeline);
-            encoder->setBuffer(work.get(), 0, 0);
-            encoder->setBuffer(vectors.get(), 0, 1);
-            encoder->setBytes(&params, sizeof(params), 2);
-            encoder->dispatchThreadgroups(MTL::Size(pairCount, 1, 1),
-                                          MTL::Size(threads, 1, 1));
-            encoder->endEncoding();
-        }
-    }
-
-    SvdStageParams sortParams{workRows, workColumns, 0, 1};
-    auto sortEncoder = NS::RetainPtr(commandBuffer->computeCommandEncoder());
-    if (!sortEncoder) {
-        AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
-    }
-    sortEncoder->setComputePipelineState(
-        metalPipeline(svdSortFunctionName(type)));
-    sortEncoder->setBuffer(work.get(), 0, 0);
-    sortEncoder->setBuffer(vectors.get(), 0, 1);
-    sortEncoder->setBytes(&sortParams, sizeof(sortParams), 2);
-    sortEncoder->dispatchThreads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
-    sortEncoder->endEncoding();
-
-    SvdFinalizeParams finalize{inputRows, inputColumns, workRows, workColumns,
-                               uint32_t(transpose)};
-    const size_t finalizeElements =
-        std::max({size_t(workColumns), size_t(inputRows) * inputRows,
-                  size_t(inputColumns) * inputColumns});
-    auto* finalizePipeline = metalPipeline(svdFinalizeFunctionName(type));
-    const auto finalizeWidth = std::min<NS::UInteger>(
-        256, finalizePipeline->maxTotalThreadsPerThreadgroup());
-    auto finalizeEncoder =
-        NS::RetainPtr(commandBuffer->computeCommandEncoder());
-    if (!finalizeEncoder) {
-        AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
-    }
-    finalizeEncoder->setComputePipelineState(finalizePipeline);
-    finalizeEncoder->setBuffer(work.get(), 0, 0);
-    finalizeEncoder->setBuffer(vectors.get(), 0, 1);
-    finalizeEncoder->setBuffer(singularValues.buffer, singularValues.offset, 2);
-    finalizeEncoder->setBuffer(u.buffer, u.offset, 3);
-    finalizeEncoder->setBuffer(vt.buffer, vt.offset, 4);
-    finalizeEncoder->setBytes(&finalize, sizeof(finalize), 5);
-    finalizeEncoder->dispatchThreads(MTL::Size(finalizeElements, 1, 1),
-                                     MTL::Size(finalizeWidth, 1, 1));
-    finalizeEncoder->endEncoding();
-    UNUSED(singularBytes);
-    UNUSED(uBytes);
-    UNUSED(vtBytes);
-    submitCommandBuffer(commandBuffer.get());
-    syncCommandQueue();
-    if (commandBuffer->status() == MTL::CommandBufferStatusError) {
-        const std::string message = metalErrorDescription(
-            commandBuffer->error(), "Metal SVD computation failed");
-        AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
-    }
-}
-
 namespace {
 
 const char* randomUniformFunctionName(const af_dtype type) {
@@ -1750,10 +2446,40 @@ void launchMetalRandomMersenne(
         AF_ERROR("The random type is not supported by the native Metal Mersenne kernel",
                  AF_ERR_NOT_SUPPORTED);
     }
+    if (outputBytes == 0 || elements == 0) return;
     if (!output.buffer || !state.buffer || !pos.buffer || !sh1.buffer ||
         !sh2.buffer || !recursionTable.buffer || !temperTable.buffer) {
         AF_ERROR("Could not allocate native Metal random buffers", AF_ERR_NO_MEM);
     }
+
+    size_t elementSize = 0;
+    switch (dataType) {
+        case f32:
+        case s32:
+        case u32: elementSize = 4; break;
+        case s64:
+        case u64: elementSize = 8; break;
+        case s8:
+        case b8:
+        case u8: elementSize = 1; break;
+        case s16:
+        case u16:
+        case f16: elementSize = 2; break;
+        default:
+            AF_ERROR("The random type is not supported by the native Metal Mersenne kernel",
+                     AF_ERR_NOT_SUPPORTED);
+    }
+
+    constexpr size_t threadgroupSize = 256;
+    const size_t elementsPerIteration =
+        threadgroupSize * (4 * sizeof(uint) / elementSize);
+    const size_t minElementsPerBlock = 32 * elementsPerIteration;
+    const size_t blocks =
+        std::min<size_t>(32, (elements - 1) / minElementsPerBlock + 1);
+    size_t elementsPerBlock = (elements - 1) / blocks + 1;
+    elementsPerBlock =
+        ((elementsPerBlock - 1) / elementsPerIteration + 1) *
+        elementsPerIteration;
 
     auto commandBuffer = NS::RetainPtr(metalCommandQueue()->commandBuffer());
     auto encoder = commandBuffer
@@ -1772,9 +2498,16 @@ void launchMetalRandomMersenne(
     encoder->setBuffer(sh2.buffer, sh2.offset, 4);
     encoder->setBuffer(recursionTable.buffer, recursionTable.offset, 5);
     encoder->setBuffer(temperTable.buffer, temperTable.offset, 6);
-    MersenneParams p{elements, mask, 0};
+    MersenneParams p{elements, elementsPerBlock, mask,
+                     static_cast<uint32_t>(blocks)};
     encoder->setBytes(&p, sizeof(p), 7);
-    encoder->dispatchThreads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
+    const auto maxThreads = pipeline->maxTotalThreadsPerThreadgroup();
+    if (maxThreads < threadgroupSize) {
+        AF_ERROR("Metal device does not support the Mersenne threadgroup size",
+                 AF_ERR_NOT_SUPPORTED);
+    }
+    encoder->dispatchThreads(MTL::Size(blocks * threadgroupSize, 1, 1),
+                             MTL::Size(threadgroupSize, 1, 1));
     encoder->endEncoding();
     submitCommandBuffer(commandBuffer.get());
 }
@@ -1931,12 +2664,12 @@ void launchMetalCooToCsr(BufferParam outputValues, const size_t outputValuesByte
                          BufferParam inputValues, const size_t inputValuesBytes,
                          BufferParam inputRows, const size_t inputRowsBytes,
                          BufferParam inputColumns, const size_t inputColumnsBytes,
-                         BufferParam cursor, const size_t cursorBytes,
+                         BufferParam permutation, const size_t permutationBytes,
                          const size_t rows, const size_t nonzeros,
                          const af_dtype type) {
     const char* suffix = sparseTypeSuffix(type);
     if (!suffix) AF_ERROR("Metal COO-to-CSR type is not supported", AF_ERR_NOT_SUPPORTED);
-    if (!outputRowIdx.buffer || (rows > 0 && !cursor.buffer))
+    if (!outputRowIdx.buffer || (nonzeros > 0 && !permutation.buffer))
         AF_ERROR("Could not allocate Metal sparse buffers", AF_ERR_NO_MEM);
     if (nonzeros > 0 && (!inputValues.buffer || !inputRows.buffer ||
                          !inputColumns.buffer || !outputValues.buffer ||
@@ -1950,35 +2683,17 @@ void launchMetalCooToCsr(BufferParam outputValues, const size_t outputValuesByte
                        : nullptr;
     if (!commandBuffer || !encoder)
         AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
-    auto width = NS::UInteger(1);
-    std::string clearName = std::string("sparse_coo_to_csr_clear_") + suffix;
-    auto* pipeline = metalPipeline(clearName.c_str());
+    // Find each CSR row boundary independently in the sorted COO rows.
+    std::string name = std::string("sparse_coo_to_csr_offsets_") + suffix;
+    auto* pipeline = metalPipeline(name.c_str());
     encoder->setComputePipelineState(pipeline);
-    encoder->setBuffer(outputRowIdx.buffer, outputRowIdx.offset, 0);
-    encoder->setBytes(&p, sizeof(p), 1);
-    width = std::min<NS::UInteger>(
+    if (!nonzeros) inputRows = outputRowIdx;  // Empty input is never read.
+    encoder->setBuffer(inputRows.buffer, inputRows.offset, 0);
+    encoder->setBuffer(outputRowIdx.buffer, outputRowIdx.offset, 1);
+    encoder->setBytes(&p, sizeof(p), 2);
+    auto width = std::min<NS::UInteger>(
         256, pipeline->maxTotalThreadsPerThreadgroup());
-    encoder->dispatchThreads(MTL::Size(rows, 1, 1), MTL::Size(width, 1, 1));
-
-    if (nonzeros > 0) {
-        std::string countName = std::string("sparse_coo_to_csr_count_") + suffix;
-        pipeline = metalPipeline(countName.c_str());
-        encoder->setComputePipelineState(pipeline);
-        encoder->setBuffer(inputRows.buffer, inputRows.offset, 0);
-        encoder->setBuffer(outputRowIdx.buffer, outputRowIdx.offset, 1);
-        encoder->setBytes(&p, sizeof(p), 2);
-        width = std::min<NS::UInteger>(
-            256, pipeline->maxTotalThreadsPerThreadgroup());
-        encoder->dispatchThreads(MTL::Size(nonzeros, 1, 1),
-                                 MTL::Size(width, 1, 1));
-    }
-
-    std::string prefixName = std::string("sparse_coo_to_csr_prefix_") + suffix;
-    pipeline = metalPipeline(prefixName.c_str());
-    encoder->setComputePipelineState(pipeline);
-    encoder->setBuffer(outputRowIdx.buffer, outputRowIdx.offset, 0);
-    encoder->setBytes(&p, sizeof(p), 1);
-    encoder->dispatchThreads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
+    encoder->dispatchThreads(MTL::Size(rows + 1, 1, 1), MTL::Size(width, 1, 1));
 
     if (rows > 0 && nonzeros > 0) {
         std::string scatterName =
@@ -1989,11 +2704,11 @@ void launchMetalCooToCsr(BufferParam outputValues, const size_t outputValuesByte
         encoder->setBuffer(inputColumns.buffer, inputColumns.offset, 1);
         encoder->setBuffer(outputValues.buffer, outputValues.offset, 2);
         encoder->setBuffer(outputColumns.buffer, outputColumns.offset, 3);
-        encoder->setBuffer(outputRowIdx.buffer, outputRowIdx.offset, 4);
+        encoder->setBuffer(permutation.buffer, permutation.offset, 4);
         encoder->setBytes(&p, sizeof(p), 5);
         width = std::min<NS::UInteger>(
             256, pipeline->maxTotalThreadsPerThreadgroup());
-        encoder->dispatchThreads(MTL::Size(rows, 1, 1),
+        encoder->dispatchThreads(MTL::Size(nonzeros, 1, 1),
                                  MTL::Size(width, 1, 1));
     }
     encoder->endEncoding();
@@ -2003,7 +2718,7 @@ void launchMetalCooToCsr(BufferParam outputValues, const size_t outputValuesByte
     UNUSED(inputValuesBytes);
     UNUSED(inputRowsBytes);
     UNUSED(inputColumnsBytes);
-    UNUSED(cursorBytes);
+    UNUSED(permutationBytes);
     finishSparseCommandBuffer(commandBuffer.get(),
                               "Metal COO-to-CSR conversion failed");
 }
@@ -2076,7 +2791,9 @@ void launchMetalSparseArithDense(
     if (!suffix) AF_ERROR("Metal sparse arithmetic type is not supported", AF_ERR_NOT_SUPPORTED);
     const size_t nonzeros = valuesBytes / (type == c32 ? sizeof(float) * 2 : sizeof(float));
     SparseArithParams p{uint32_t(nonzeros), uint32_t(outputDims[0]),
-                        uint32_t(outputDims[1]), uint32_t(rhsStrides[1]),
+                        uint32_t(outputDims[1]), rhsStrides[0],
+                        rhsStrides[1], outputStrides[0],
+                        outputStrides[1],
                         uint32_t(csr), uint32_t(reverse), operation};
     if (!output.buffer || !values.buffer || !rows.buffer || !columns.buffer ||
         !rhs.buffer)
@@ -2119,7 +2836,8 @@ void launchMetalSparseArithValues(
     if (!suffix) AF_ERROR("Metal sparse arithmetic type is not supported", AF_ERR_NOT_SUPPORTED);
     const size_t nonzeros = valuesBytes / (type == c32 ? sizeof(float) * 2 : sizeof(float));
     SparseArithParams p{uint32_t(nonzeros), uint32_t(rhsDims[0]),
-                        uint32_t(rhsDims[1]), uint32_t(rhsStrides[1]),
+                        uint32_t(rhsDims[1]), rhsStrides[0],
+                        rhsStrides[1], 0, 0,
                         uint32_t(csr), uint32_t(reverse), operation};
     if (!values.buffer || !rows.buffer || !columns.buffer || !rhs.buffer)
         AF_ERROR("Could not allocate Metal sparse arithmetic buffers", AF_ERR_NO_MEM);
@@ -2556,6 +3274,82 @@ void siftSubtractMetal(Array<float>& output, const Array<float>& first,
                          "SIFT pyramid subtraction");
 }
 
+void siftExtremaFlagsMetal(Array<unsigned char>& output,
+                           const Array<float>& previous,
+                           const Array<float>& center,
+                           const Array<float>& next,
+                           const float threshold) {
+    const size_t elements = size_t(center.elements());
+    if (elements == 0) return;
+
+    struct SiftExtremaParams {
+        uint64_t elements;
+        uint64_t width;
+        uint64_t height;
+        float threshold;
+    } p{uint64_t(elements), uint64_t(center.dims()[0]),
+        uint64_t(center.dims()[1]), threshold};
+
+    launchThreeInputKernel(
+        output.bufferParam(), elements * sizeof(unsigned char),
+        previous.bufferParam(), elements * sizeof(float), center.bufferParam(),
+        elements * sizeof(float), next.bufferParam(), elements * sizeof(float),
+        &p, sizeof(p), elements, "sift_extrema_flags_float",
+        "SIFT extrema detection");
+}
+
+void siftDescriptorMetal(Array<float>& output, const Array<float>& features,
+                         const Array<unsigned>& outputIndices,
+                         const Array<float>& image, const unsigned count,
+                         const float scale) {
+    if (count == 0) return;
+    if (!output.bufferParam().buffer || !features.bufferParam().buffer ||
+        !outputIndices.bufferParam().buffer || !image.bufferParam().buffer) {
+        AF_ERROR("Could not allocate Metal SIFT descriptor buffers",
+                 AF_ERR_NO_MEM);
+    }
+
+    struct SiftDescriptorParams {
+        uint32_t featureCount;
+        uint32_t rows;
+        uint32_t columns;
+        float scale;
+    } p{count, uint32_t(image.dims()[0]), uint32_t(image.dims()[1]), scale};
+
+    const BufferParam imageParam = image.bufferParam();
+    const BufferParam featureParam = features.bufferParam();
+    const BufferParam indexParam = outputIndices.bufferParam();
+    const BufferParam outputParam = output.bufferParam();
+
+    auto commandBuffer = NS::RetainPtr(metalCommandQueue()->commandBuffer());
+    auto encoder = commandBuffer
+                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
+                       : nullptr;
+    if (!commandBuffer || !encoder) {
+        AF_ERROR("Could not create a Metal command encoder", AF_ERR_RUNTIME);
+    }
+    auto* pipeline = metalPipeline("sift_descriptor_float");
+    if (pipeline->maxTotalThreadsPerThreadgroup() < 128) {
+        AF_ERROR("Metal SIFT descriptor requires 128 threads per threadgroup",
+                 AF_ERR_NOT_SUPPORTED);
+    }
+    encoder->setComputePipelineState(pipeline);
+    encoder->setBuffer(imageParam.buffer, imageParam.offset, 0);
+    encoder->setBuffer(featureParam.buffer, featureParam.offset, 1);
+    encoder->setBuffer(indexParam.buffer, indexParam.offset, 2);
+    encoder->setBuffer(outputParam.buffer, outputParam.offset, 3);
+    encoder->setBytes(&p, sizeof(p), 4);
+    encoder->dispatchThreadgroups(MTL::Size(1, count, 1),
+                                 MTL::Size(128, 1, 1));
+    encoder->endEncoding();
+    submitCommandBuffer(commandBuffer.get());
+    if (commandBuffer->status() == MTL::CommandBufferStatusError) {
+        const std::string message = metalErrorDescription(
+            commandBuffer->error(), "Metal SIFT descriptor failed");
+        AF_ERROR(message.c_str(), AF_ERR_RUNTIME);
+    }
+}
+
 void arrayAddMetal(Param<float> output, CParam<float> left,
                    CParam<float> right) {
     ArrayAddParams p{};
@@ -2596,285 +3390,6 @@ void launchMetalExampleFunction(
     launchTwoInputKernel(output, outputBytes, left, leftBytes, right, rightBytes,
                          &p, sizeof(p), static_cast<size_t>(dims.elements()),
                          exampleFunctionName(type), "example function");
-}
-
-namespace {
-
-const char* triangularSolveFunctionName(const af_dtype type) {
-    switch (type) {
-        case f32: return "solve_triangular_float";
-        case c32: return "solve_triangular_cfloat";
-        default: return nullptr;
-    }
-}
-
-const char* luSolveFunctionName(const af_dtype type) {
-    switch (type) {
-        case f32: return "solve_lu_float";
-        case c32: return "solve_lu_cfloat";
-        default: return nullptr;
-    }
-}
-
-const char* generalSolveFunctionName(const af_dtype type) {
-    switch (type) {
-        case f32: return "solve_general_float";
-        case c32: return "solve_general_cfloat";
-        default: return nullptr;
-    }
-}
-
-const char* gramFunctionName(const af_dtype type) {
-    switch (type) {
-        case f32: return "solve_gram_float";
-        case c32: return "solve_gram_cfloat";
-        default: return nullptr;
-    }
-}
-
-const char* expandFunctionName(const af_dtype type) {
-    switch (type) {
-        case f32: return "solve_expand_float";
-        case c32: return "solve_expand_cfloat";
-        default: return nullptr;
-    }
-}
-
-void setStrides(uint64_t (&dst)[4], const af::dim4& src) {
-    for (int i = 0; i < 4; ++i) dst[i] = static_cast<uint64_t>(src[i]);
-}
-
-void setSolveParams(SolveParams& p, const af::dim4& aDims,
-                    const af::dim4& aStrides, const af::dim4& bDims,
-                    const af::dim4& bStrides) {
-    p.rows       = static_cast<uint64_t>(aDims[0]);
-    p.columns    = static_cast<uint64_t>(aDims[1]);
-    p.rhsColumns = static_cast<uint64_t>(bDims[1]);
-    setStrides(p.aStrides, aStrides);
-    setStrides(p.bStrides, bStrides);
-    p.batchZ = static_cast<uint32_t>(std::max<dim_t>(1, bDims[2]));
-    p.batch = static_cast<uint32_t>(bDims[2] * bDims[3]);
-}
-
-void setSolveGramParams(SolveGramParams& p, const af::dim4& aDims,
-                        const af::dim4& aStrides, const af::dim4& bStrides,
-                        const af::dim4& gramStrides,
-                        const af::dim4& rhsStrides, const bool under) {
-    p.rows       = static_cast<uint64_t>(aDims[0]);
-    p.columns    = static_cast<uint64_t>(aDims[1]);
-    p.rank       = static_cast<uint64_t>(under ? aDims[0] : aDims[1]);
-    p.rhsColumns = 0;
-    setStrides(p.aStrides, aStrides);
-    setStrides(p.bStrides, bStrides);
-    setStrides(p.gramStrides, gramStrides);
-    setStrides(p.rhsStrides, rhsStrides);
-    p.batchZ = static_cast<uint32_t>(std::max<dim_t>(1, aDims[2]));
-    p.batch = static_cast<uint32_t>(aDims[2] * aDims[3]);
-    p.underdetermined = under;
-}
-
-void setExpandParams(SolveExpandParams& p, const af::dim4& aDims,
-                     const af::dim4& aStrides, const af::dim4& yStrides,
-                     const af::dim4& outputStrides, const af::dim4& yDims) {
-    p.rows       = static_cast<uint64_t>(aDims[0]);
-    p.columns    = static_cast<uint64_t>(aDims[1]);
-    p.rhsColumns = static_cast<uint64_t>(yDims[1]);
-    setStrides(p.aStrides, aStrides);
-    setStrides(p.yStrides, yStrides);
-    setStrides(p.outputStrides, outputStrides);
-    p.batchZ = static_cast<uint32_t>(std::max<dim_t>(1, aDims[2]));
-    p.batch = static_cast<uint32_t>(aDims[2] * aDims[3]);
-}
-
-}  // namespace
-
-bool supportsMetalSolve(const af_dtype type) noexcept {
-    return triangularSolveFunctionName(type) != nullptr;
-}
-
-void launchMetalTriangularSolve(BufferParam a, const af::dim4& aDims,
-                                const af::dim4& aStrides, BufferParam b,
-                                const af::dim4& bDims,
-                                const af::dim4& bStrides, const bool upper,
-                                const bool unit, const af_dtype type) {
-    const char* functionName = triangularSolveFunctionName(type);
-    if (!functionName) {
-        AF_ERROR("Input type is not supported by the Metal triangular solve kernel",
-                 AF_ERR_NOT_SUPPORTED);
-    }
-    if (!a.buffer || !b.buffer) AF_ERROR("Could not allocate Metal solve buffers",
-                                        AF_ERR_NO_MEM);
-    SolveParams p{};
-    setSolveParams(p, aDims, aStrides, bDims, bStrides);
-    p.upper = upper;
-    p.unit = unit;
-    auto commandBuffer = NS::RetainPtr(metalCommandQueue()->commandBuffer());
-    auto encoder = commandBuffer
-                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
-                       : nullptr;
-    if (!commandBuffer || !encoder)
-        AF_ERROR("Could not create a Metal solve command encoder", AF_ERR_RUNTIME);
-    auto* pipeline = metalPipeline(functionName);
-    encoder->setComputePipelineState(pipeline);
-    encoder->setBuffer(a.buffer, a.offset, 0);
-    encoder->setBuffer(b.buffer, b.offset, 1);
-    encoder->setBytes(&p, sizeof(p), 2);
-    const size_t total = static_cast<size_t>(p.batch) * p.rhsColumns;
-    const auto width = std::min<NS::UInteger>(256,
-                                              pipeline->maxTotalThreadsPerThreadgroup());
-    encoder->dispatchThreads(MTL::Size(total, 1, 1), MTL::Size(width, 1, 1));
-    encoder->endEncoding();
-    submitCommandBuffer(commandBuffer.get());
-}
-
-void launchMetalLUSolve(BufferParam a, const af::dim4& aDims,
-                        const af::dim4& aStrides, BufferParam pivot,
-                        const af::dim4& pivotDims,
-                        const af::dim4& pivotStrides, BufferParam b,
-                        const af::dim4& bDims, const af::dim4& bStrides,
-                        const af_dtype type) {
-    const char* functionName = luSolveFunctionName(type);
-    if (!functionName) {
-        AF_ERROR("Input type is not supported by the Metal LU solve kernel",
-                 AF_ERR_NOT_SUPPORTED);
-    }
-    if (!a.buffer || !pivot.buffer || !b.buffer)
-        AF_ERROR("Could not allocate Metal solve buffers", AF_ERR_NO_MEM);
-    UNUSED(pivotDims);
-    SolveParams p{};
-    setSolveParams(p, aDims, aStrides, bDims, bStrides);
-    setStrides(p.pivotStrides, pivotStrides);
-    auto commandBuffer = NS::RetainPtr(metalCommandQueue()->commandBuffer());
-    auto encoder = commandBuffer
-                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
-                       : nullptr;
-    if (!commandBuffer || !encoder)
-        AF_ERROR("Could not create a Metal solve command encoder", AF_ERR_RUNTIME);
-    auto* pipeline = metalPipeline(functionName);
-    encoder->setComputePipelineState(pipeline);
-    encoder->setBuffer(a.buffer, a.offset, 0);
-    encoder->setBuffer(pivot.buffer, pivot.offset, 1);
-    encoder->setBuffer(b.buffer, b.offset, 2);
-    encoder->setBytes(&p, sizeof(p), 3);
-    const size_t total = static_cast<size_t>(p.batch) * p.rhsColumns;
-    const auto width = std::min<NS::UInteger>(256,
-                                              pipeline->maxTotalThreadsPerThreadgroup());
-    encoder->dispatchThreads(MTL::Size(total, 1, 1), MTL::Size(width, 1, 1));
-    encoder->endEncoding();
-    submitCommandBuffer(commandBuffer.get());
-}
-
-void launchMetalGeneralSolve(BufferParam a, const af::dim4& aDims,
-                             const af::dim4& aStrides, BufferParam b,
-                             const af::dim4& bDims,
-                             const af::dim4& bStrides, const af_dtype type) {
-    const char* functionName = generalSolveFunctionName(type);
-    if (!functionName) {
-        AF_ERROR("Input type is not supported by the Metal solve kernel",
-                 AF_ERR_NOT_SUPPORTED);
-    }
-    if (!a.buffer || !b.buffer) AF_ERROR("Could not allocate Metal solve buffers",
-                                        AF_ERR_NO_MEM);
-    SolveParams p{};
-    setSolveParams(p, aDims, aStrides, bDims, bStrides);
-    auto commandBuffer = NS::RetainPtr(metalCommandQueue()->commandBuffer());
-    auto encoder = commandBuffer
-                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
-                       : nullptr;
-    if (!commandBuffer || !encoder)
-        AF_ERROR("Could not create a Metal solve command encoder", AF_ERR_RUNTIME);
-    auto* pipeline = metalPipeline(functionName);
-    encoder->setComputePipelineState(pipeline);
-    encoder->setBuffer(a.buffer, a.offset, 0);
-    encoder->setBuffer(b.buffer, b.offset, 1);
-    encoder->setBytes(&p, sizeof(p), 2);
-    const auto width = std::min<NS::UInteger>(64,
-                                              pipeline->maxTotalThreadsPerThreadgroup());
-    encoder->dispatchThreads(MTL::Size(p.batch, 1, 1), MTL::Size(width, 1, 1));
-    encoder->endEncoding();
-    submitCommandBuffer(commandBuffer.get());
-}
-
-void launchMetalLeastSquares(BufferParam a, const af::dim4& aDims,
-                             const af::dim4& aStrides, BufferParam b,
-                             const af::dim4& bDims,
-                             const af::dim4& bStrides, BufferParam gram,
-                             const af::dim4& gramDims,
-                             const af::dim4& gramStrides, BufferParam rhs,
-                             const af::dim4& rhsDims,
-                             const af::dim4& rhsStrides, BufferParam output,
-                             const af::dim4& outputDims,
-                             const af::dim4& outputStrides,
-                             const af_dtype type) {
-    const char* gramName = gramFunctionName(type);
-    const char* generalName = generalSolveFunctionName(type);
-    if (!gramName || !generalName) {
-        AF_ERROR("Input type is not supported by the Metal least-squares kernel",
-                 AF_ERR_NOT_SUPPORTED);
-    }
-    if (!a.buffer || !b.buffer || !gram.buffer || !rhs.buffer || !output.buffer)
-        AF_ERROR("Could not allocate Metal solve buffers", AF_ERR_NO_MEM);
-    const bool under = aDims[0] < aDims[1];
-    auto commandBuffer = NS::RetainPtr(metalCommandQueue()->commandBuffer());
-    auto encoder = commandBuffer
-                       ? NS::RetainPtr(commandBuffer->computeCommandEncoder())
-                       : nullptr;
-    if (!commandBuffer || !encoder)
-        AF_ERROR("Could not create a Metal solve command encoder", AF_ERR_RUNTIME);
-
-    SolveGramParams gp{};
-    setSolveGramParams(gp, aDims, aStrides, bStrides, gramStrides, rhsStrides,
-                       under);
-    gp.rhsColumns = static_cast<uint64_t>(bDims[1]);
-    encoder->setComputePipelineState(metalPipeline(gramName));
-    encoder->setBuffer(a.buffer, a.offset, 0);
-    encoder->setBuffer(b.buffer, b.offset, 1);
-    encoder->setBuffer(gram.buffer, gram.offset, 2);
-    encoder->setBuffer(rhs.buffer, rhs.offset, 3);
-    encoder->setBytes(&gp, sizeof(gp), 4);
-    const auto width = std::min<NS::UInteger>(64,
-        metalPipeline(gramName)->maxTotalThreadsPerThreadgroup());
-    encoder->dispatchThreads(MTL::Size(gp.batch, 1, 1), MTL::Size(width, 1, 1));
-    encoder->memoryBarrier(MTL::BarrierScopeBuffers);
-
-    SolveParams sp{};
-    sp.rows = static_cast<uint64_t>(gramDims[0]);
-    sp.columns = static_cast<uint64_t>(gramDims[1]);
-    sp.rhsColumns = static_cast<uint64_t>(rhsDims[1]);
-    setStrides(sp.aStrides, gramStrides);
-    setStrides(sp.bStrides, rhsStrides);
-    sp.batchZ = static_cast<uint32_t>(std::max<dim_t>(1, gramDims[2]));
-    sp.batch = static_cast<uint32_t>(gramDims[2] * gramDims[3]);
-    encoder->setComputePipelineState(metalPipeline(generalName));
-    encoder->setBuffer(gram.buffer, gram.offset, 0);
-    encoder->setBuffer(rhs.buffer, rhs.offset, 1);
-    encoder->setBytes(&sp, sizeof(sp), 2);
-    const auto generalWidth = std::min<NS::UInteger>(64,
-        metalPipeline(generalName)->maxTotalThreadsPerThreadgroup());
-    encoder->dispatchThreads(MTL::Size(sp.batch, 1, 1),
-                             MTL::Size(generalWidth, 1, 1));
-    encoder->memoryBarrier(MTL::BarrierScopeBuffers);
-
-    if (under) {
-        SolveExpandParams ep{};
-        setExpandParams(ep, aDims, aStrides, rhsStrides, outputStrides,
-                        rhsDims);
-        encoder->setComputePipelineState(metalPipeline(expandFunctionName(type)));
-        encoder->setBuffer(a.buffer, a.offset, 0);
-        encoder->setBuffer(rhs.buffer, rhs.offset, 1);
-        encoder->setBuffer(output.buffer, output.offset, 2);
-        encoder->setBytes(&ep, sizeof(ep), 3);
-        const auto expandWidth = std::min<NS::UInteger>(256,
-            metalPipeline(expandFunctionName(type))->maxTotalThreadsPerThreadgroup());
-        encoder->dispatchThreads(MTL::Size(size_t(ep.batch) * ep.rhsColumns, 1, 1),
-                                 MTL::Size(expandWidth, 1, 1));
-    } else if (output.buffer != rhs.buffer) {
-        // Overdetermined solves return rhs directly; this branch is retained
-        // for callers that supplied a separate output allocation.
-        UNUSED(outputDims);
-    }
-    encoder->endEncoding();
-    submitCommandBuffer(commandBuffer.get());
 }
 
 }  // namespace kernel

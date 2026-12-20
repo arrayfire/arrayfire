@@ -14,7 +14,10 @@ struct SparseArithParams {
     uint nonzeros;
     uint rows;
     uint columns;
-    uint rhsStride;
+    long rhsStride0;
+    long rhsStride1;
+    long outputStride0;
+    long outputStride1;
     uint csr;
     uint reverse;
     uint operation;
@@ -57,11 +60,11 @@ kernel void sparse_arith_dense_##NAME(                                         \
     }                                                                            \
     const uint column = uint(columnIndices[gid]);                               \
     if (row >= p.rows || column >= p.columns) return;                           \
-    const TYPE dense = rhs[row + column * p.rhsStride];                         \
+    const TYPE dense = rhs[row * p.rhsStride0 + column * p.rhsStride1];       \
     const TYPE sparse = values[gid];                                            \
     const TYPE left = p.reverse ? dense : sparse;                               \
     const TYPE right = p.reverse ? sparse : dense;                              \
-    output[row + column * p.rhsStride] =                                       \
+    output[row * p.outputStride0 + column * p.outputStride1] =                \
         sparse_arith_apply_##NAME(left, right, p.operation);                    \
 }                                                                               \
 kernel void sparse_arith_values_##NAME(                                        \
@@ -83,7 +86,7 @@ kernel void sparse_arith_values_##NAME(                                        \
     }                                                                            \
     const uint column = uint(columnIndices[gid]);                               \
     if (row >= p.rows || column >= p.columns) return;                           \
-    const TYPE dense = rhs[row + column * p.rhsStride];                         \
+    const TYPE dense = rhs[row * p.rhsStride0 + column * p.rhsStride1];       \
     const TYPE sparse = values[gid];                                            \
     const TYPE left = p.reverse ? dense : sparse;                               \
     const TYPE right = p.reverse ? sparse : dense;                              \

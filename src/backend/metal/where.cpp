@@ -10,6 +10,7 @@
 #include <Array.hpp>
 #include <common/Binary.hpp>
 #include <common/Transform.hpp>
+#include <kernel/compact.hpp>
 #include <math.hpp>
 #include <memory.hpp>
 #include <platform.hpp>
@@ -31,10 +32,22 @@ Array<uint> where(const Array<T> &in) {
     static const T zero  = scalar<T>(0);
 
     const T *iptr = in.getHostPtr();
+    getQueue().sync();
+    if (kernel::supportsCompact(in) && in.elements() >= (1 << 20)) {
+        // Predictable masks are cheap to scan on the CPU. Sample adjacent
+        // pairs across the array to detect frequent changes in membership.
+        constexpr dim_t samples = 256;
+        const dim_t step = in.elements() / samples;
+        unsigned changes = 0;
+        for (dim_t i = 0; i < samples; ++i) {
+            const dim_t j = i * step + i;
+            changes += (iptr[j] != zero) != (iptr[j + 1] != zero);
+        }
+        if (changes >= samples / 8)
+            return kernel::compact<kernel::CompactMode::Where>(in);
+    }
     auto out_vec  = memAlloc<uint>(in.elements());
     uint *out_ptr = bufferData<uint>(out_vec.get());
-    getQueue().sync();
-
     dim_t count = 0;
     dim_t idx   = 0;
     for (dim_t w = 0; w < dims[3]; w++) {

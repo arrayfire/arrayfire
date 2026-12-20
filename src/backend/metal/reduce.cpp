@@ -9,6 +9,7 @@
 
 #include <Array.hpp>
 #include <common/half.hpp>
+#include <kernel/compact.hpp>
 #include <kernel/reduce.hpp>
 #include <platform.hpp>
 #include <queue.hpp>
@@ -48,8 +49,14 @@ void reduce_by_key(Array<Tk> &keys_out, Array<To> &vals_out,
     dim4 okdims = keys.dims();
     dim4 ovdims = vals.dims();
 
-    Array<Tk> fullsz_okeys = createEmptyArray<Tk>(okdims);
-    Array<int> reducedCount = createEmptyArray<int>(1);
+    if (!okdims[0]) {
+        ovdims[dim] = 0;
+        keys_out = createEmptyArray<Tk>(okdims);
+        vals_out = createEmptyArray<To>(ovdims);
+        return;
+    }
+    if (okdims[0] > std::numeric_limits<int>::max())
+        AF_ERROR("Metal reduce-by-key length exceeds supported size", AF_ERR_SIZE);
     const af_dtype keyType =
         static_cast<af_dtype>(af::dtype_traits<Tk>::af_type);
     const af_dtype inputType =
@@ -59,24 +66,25 @@ void reduce_by_key(Array<Tk> &keys_out, Array<To> &vals_out,
     if (!kernel::supportsMetalReduceByKey(keyType, inputType, outputType))
         AF_ERROR("Types are not supported by the Metal reduce-by-key kernel",
                  AF_ERR_NOT_SUPPORTED);
-    getQueue().enqueueNative(kernel::reduceByKeyCompactMetal<Tk>, fullsz_okeys,
-                             reducedCount, keys);
-    getQueue().sync();
-    const int n_reduced = reducedCount.getHostPtr()[0];
-
-    okdims[0]   = n_reduced;
-    ovdims[dim] = n_reduced;
-
-    std::vector<af_seq> index;
-    for (int i = 0; i < keys.ndims(); ++i) {
-        af_seq s = {0.0, static_cast<double>(okdims[i]) - 1, 1.0};
-        index.push_back(s);
+    auto offsets = createEmptyArray<uint>(0);
+    auto okeys = createEmptyArray<Tk>(0);
+    if (okdims[0] <= 4096) {
+        okeys = createEmptyArray<Tk>(okdims);
+        offsets = createEmptyArray<uint>(okdims[0] + 1);
+        getQueue().enqueueNative(kernel::reduceByKeyCompactMetal<Tk>, okeys,
+                                 offsets, keys);
+        getQueue().sync();
+        okdims[0] = offsets.getHostPtr()[okdims[0]];
+        okeys.resetDims(okdims);
+    } else {
+        okeys = kernel::compact<kernel::CompactMode::Keys>(keys, &offsets);
     }
-    Array<Tk> okeys = createSubArray<Tk>(fullsz_okeys, index, true);
+    const int n_reduced = static_cast<int>(okeys.elements());
+    ovdims[dim] = n_reduced;
     Array<To> ovals = createEmptyArray<To>(ovdims);
 
     getQueue().enqueueNative(kernel::reduceByKeyMetal<op, Ti, Tk, To>, ovals,
-                             keys, vals, dim, n_reduced, change_nan, nanval);
+                             offsets, vals, dim, n_reduced, change_nan, nanval);
 
     keys_out = okeys;
     vals_out = ovals;

@@ -80,3 +80,50 @@ DEFINE_HAMMING(nearest_hamming_uchar, uchar)
 DEFINE_HAMMING(nearest_hamming_ushort, ushort)
 DEFINE_HAMMING(nearest_hamming_uint, uint)
 DEFINE_HAMMING(nearest_hamming_ulong, ulong)
+
+template<typename R, typename T>
+R nearestTerm(T a, T b, uint metric) {
+    const R delta = R(a) - R(b);
+    if (metric == 0) return a >= b ? delta : R(b) - R(a);
+    return delta * delta;
+}
+
+template<typename R, typename T>
+R hammingTerm(T a, T b, uint) {
+    return R(popcount(a ^ b));
+}
+
+// The dispatcher selects this path only for unit feature strides.
+#define DEFINE_NEAREST_SIMD(NAME, TYPE, RESULT, TERM)                       \
+kernel void NAME(const device TYPE* query [[buffer(0)]],                    \
+                 const device TYPE* train [[buffer(1)]],                    \
+                 device RESULT* output [[buffer(2)]],                       \
+                 constant NearestNeighbourParams& p [[buffer(3)]],          \
+                 uint gid [[thread_position_in_grid]],                      \
+                 uint lane [[thread_index_in_simdgroup]],                   \
+                 uint width [[threads_per_simdgroup]]) {                    \
+    const uint pair = gid / width;                                          \
+    const uint t = pair % uint(p.outputDims[0]);                            \
+    const uint q = pair / uint(p.outputDims[0]);                            \
+    const uint other = 1 - p.distanceDimension;                             \
+    const ulong qb = q * p.queryStrides[other];                             \
+    const ulong tb = t * p.trainStrides[other];                             \
+    RESULT sum = RESULT(0);                                                 \
+    for (ulong k = lane; k < p.queryDims[p.distanceDimension]; k += width)  \
+        sum += TERM<RESULT>(query[qb + k], train[tb + k], p.distanceType);  \
+    sum = simd_sum(sum);                                                    \
+    if (lane == 0)                                                          \
+        output[t * p.outputStrides[0] + q * p.outputStrides[1]] = sum;      \
+}
+
+DEFINE_NEAREST_SIMD(nearest_float_simd, float, float, nearestTerm)
+DEFINE_NEAREST_SIMD(nearest_int_simd, int, int, nearestTerm)
+DEFINE_NEAREST_SIMD(nearest_uint_simd, uint, uint, nearestTerm)
+DEFINE_NEAREST_SIMD(nearest_char_int_simd, char, int, nearestTerm)
+DEFINE_NEAREST_SIMD(nearest_uchar_uint_simd, uchar, uint, nearestTerm)
+DEFINE_NEAREST_SIMD(nearest_short_int_simd, short, int, nearestTerm)
+DEFINE_NEAREST_SIMD(nearest_ushort_uint_simd, ushort, uint, nearestTerm)
+DEFINE_NEAREST_SIMD(nearest_hamming_uchar_simd, uchar, uint, hammingTerm)
+DEFINE_NEAREST_SIMD(nearest_hamming_ushort_simd, ushort, uint, hammingTerm)
+DEFINE_NEAREST_SIMD(nearest_hamming_uint_simd, uint, uint, hammingTerm)
+DEFINE_NEAREST_SIMD(nearest_hamming_ulong_simd, ulong, uint, hammingTerm)
