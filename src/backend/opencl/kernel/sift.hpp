@@ -407,7 +407,7 @@ void sift(unsigned* out_feat, unsigned* out_dlen, Param& x_out, Param& y_out,
     vector<bufptr> d_size_pyr;
     vector<bufptr> d_ori_pyr;
     vector<bufptr> d_desc_pyr;
-    vector<unsigned> feat_pyr(n_octaves, 0);
+    vector<unsigned> feat_pyr;
 
     d_x_pyr.reserve(n_octaves);
     d_y_pyr.reserve(n_octaves);
@@ -415,6 +415,7 @@ void sift(unsigned* out_feat, unsigned* out_dlen, Param& x_out, Param& y_out,
     d_size_pyr.reserve(n_octaves);
     d_ori_pyr.reserve(n_octaves);
     d_desc_pyr.reserve(n_octaves);
+    feat_pyr.reserve(n_octaves);
     unsigned total_feat = 0;
 
     const unsigned d  = DescrWidth;
@@ -624,9 +625,9 @@ void sift(unsigned* out_feat, unsigned* out_dlen, Param& x_out, Param& y_out,
         CL_DEBUG_FINISH(getQueue());
 
         total_feat += oriented_feat;
-        feat_pyr[o] = oriented_feat;
 
         if (oriented_feat > 0) {
+            feat_pyr.push_back(oriented_feat);
             d_x_pyr.emplace_back(std::move(d_oriented_x));
             d_y_pyr.emplace_back(std::move(d_oriented_y));
             d_response_pyr.emplace_back(std::move(d_oriented_response));
@@ -698,9 +699,7 @@ void sift(unsigned* out_feat, unsigned* out_dlen, Param& x_out, Param& y_out,
     }
 
     unsigned offset = 0;
-    for (unsigned i = 0; i < n_octaves; i++) {
-        if (feat_pyr[i] == 0) continue;
-
+    for (size_t i = 0; i < feat_pyr.size(); i++) {
         getQueue().enqueueCopyBuffer(*d_x_pyr[i], *x_out.data, 0,
                                      offset * sizeof(float),
                                      feat_pyr[i] * sizeof(float));
