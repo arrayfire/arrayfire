@@ -372,8 +372,10 @@ __global__ void computeEvalHomography(
             __syncthreads();
         }
 
-        inliers.ptr[bid_x] = s_inliers[0];
-        idx.ptr[bid_x]     = s_idx[0];
+        if (tid_x == 0) {
+            inliers.ptr[bid_x] = s_inliers[0];
+            idx.ptr[bid_x]     = s_idx[0];
+        }
     }
 }
 
@@ -410,8 +412,10 @@ __global__ void computeMedian(Param<float> median, Param<unsigned> idx,
         __syncthreads();
     }
 
-    median.ptr[bid] = s_median[0];
-    idx.ptr[bid]    = s_idx[0];
+    if (tid == 0) {
+        median.ptr[bid] = s_median[0];
+        idx.ptr[bid]    = s_idx[0];
+    }
 }
 
 #define DIVUP(A, B) (((A) + (B)-1) / (B))
@@ -448,8 +452,10 @@ __global__ void findMinMedian(float* minMedian, unsigned* minIdx,
         __syncthreads();
     }
 
-    *minMedian = s_minMedian[0];
-    *minIdx    = s_minIdx[0];
+    if (tid == 0) {
+        *minMedian = s_minMedian[0];
+        *minIdx    = s_minIdx[0];
+    }
 }
 
 #undef DIVUP
