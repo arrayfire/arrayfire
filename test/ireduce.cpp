@@ -573,3 +573,27 @@ TEST(IndexedReduce, MaxMinWideMatrixDim1) {
     ASSERT_VEC_ARRAY_EQ(min_gold, af::dim4(3), val);
     ASSERT_VEC_ARRAY_EQ(min_idx, af::dim4(3), idx);
 }
+
+TEST(IndexedReduce, MaxShortVectorDim2) {
+    const float h_in[] = {0.0f, 2.709f};
+    array in(af::dim4(1, 1, 2), h_in);
+    array val, idx;
+    max(val, idx, in, 2);
+
+    const vector<float> expected_val    = {h_in[1]};
+    const vector<unsigned> expected_idx = {1};
+    ASSERT_VEC_ARRAY_EQ(expected_val, af::dim4(1), val);
+    ASSERT_VEC_ARRAY_EQ(expected_idx, af::dim4(1), idx);
+}
+
+TEST(IndexedReduce, MinBatchedVectorDim2) {
+    const int h_in[] = {14, 2, 14, 3, 14, 1};
+    array in(af::dim4(1, 2, 3), h_in);
+    array val, idx;
+    min(val, idx, in, 2);
+
+    const vector<int> expected_val      = {14, 1};
+    const vector<unsigned> expected_idx = {2, 2};
+    ASSERT_VEC_ARRAY_EQ(expected_val, af::dim4(1, 2), val);
+    ASSERT_VEC_ARRAY_EQ(expected_idx, af::dim4(1, 2), idx);
+}
