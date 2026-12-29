@@ -153,6 +153,10 @@ void transpose_inplace(Param<T> input) {
             //
             // Run only bottom triangle. std::swap swaps with upper triangle
             for (dim_t j = 0; j < idims[1]; ++j) {
+                if (conjugate) {
+                    const dim_t diagonal = getIdx(istrides, j, j, k, l);
+                    in[diagonal]         = getConjugate(in[diagonal]);
+                }
                 for (dim_t i = j + 1; i < idims[0]; ++i) {
                     // calculate array indices based on offsets and strides
                     // the helper getIdx takes care of indices
