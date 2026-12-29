@@ -11,7 +11,7 @@ class ArrayFireConan(ConanFile):
     name = "arrayfire"
     version = ARRAYFIRE_VERSION
     license = "BSD"
-    author = "jacobkahn jacobkahn1@gmail.com"
+    author = "ArrayFire"
     url = "https://github.com/arrayfire/arrayfire"
     requires = []
     description = "ArrayFire: a general purpose GPU library"
