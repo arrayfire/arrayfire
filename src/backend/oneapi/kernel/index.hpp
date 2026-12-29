@@ -100,10 +100,12 @@ class indexKernel {
                     trimIndex(s3 ? gw * p.steps[3] + p.offs[3] : ptr3[gw],
                               inp.dims[3]);
             // offset input and output pointers
-            const T* src = (const T*)in.get_pointer() + (i + j + k + l);
-            T* dst       = (T*)out.get_pointer() +
-                     (gx * outp.strides[0] + gy * outp.strides[1] +
-                      gz * outp.strides[2] + gw * outp.strides[3]);
+            const T* src =
+                (const T*)in.get_pointer() + (i + j + k + l) + inp.offset;
+            T* dst =
+                (T*)out.get_pointer() +
+                (gx * outp.strides[0] + gy * outp.strides[1] +
+                 gz * outp.strides[2] + gw * outp.strides[3] + outp.offset);
             // set the output
             dst[0] = src[0];
         }
@@ -137,14 +139,12 @@ void index(Param<T> out, Param<T> in, IndexKernelParam& p,
     blocks[0] *= threads[0];
 
     sycl::nd_range<3> marange(blocks, threads);
-    sycl::buffer<uint> *idxArrs_get[4];
-    for (dim_t x = 0; x < 4; ++x)
-        idxArrs_get[x] = idxArrs[x].get();
+    sycl::buffer<uint>* idxArrs_get[4];
+    for (dim_t x = 0; x < 4; ++x) idxArrs_get[x] = idxArrs[x].get();
     getQueue().submit([&](sycl::handler& h) {
         auto pp = p;
         for (dim_t x = 0; x < 4; ++x) {
-            pp.ptr[x] =
-                idxArrs_get[x]->get_access<sycl::access::mode::read>(h);
+            pp.ptr[x] = idxArrs_get[x]->get_access<sycl::access::mode::read>(h);
         }
 
         h.parallel_for(

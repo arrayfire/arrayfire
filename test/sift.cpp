@@ -162,9 +162,9 @@ void siftTest(string pTestFile, unsigned nLayers, float contrastThr,
             af_load_image(&inArray_f32, inFiles[testId].c_str(), false));
         ASSERT_SUCCESS(conv_image<T>(&inArray, inArray_f32));
 
-        ASSERT_SUCCESS(af_sift(&feat, &desc, inArray, nLayers,
-                                           contrastThr, edgeThr, initSigma,
-                                           doubleInput, 1.f / 256.f, 0.05f));
+        ASSERT_SUCCESS(af_sift(&feat, &desc, inArray, nLayers, contrastThr,
+                               edgeThr, initSigma, doubleInput, 1.f / 256.f,
+                               0.05f));
 
         dim_t n = 0;
         af_array x, y, score, orientation, size;
@@ -349,4 +349,18 @@ TEST(SIFT, CPP) {
     delete[] outOrientation;
     delete[] outSize;
     delete[] outDesc;
+}
+
+TEST(SIFT, NoFeaturesInFirstOctave) {
+    UNSUPPORTED_BACKEND(AF_BACKEND_ONEAPI);
+
+    // Keypoints of this image are only found after the first octave
+    array in = sin(range(dim4(32, 32))) + 6.978f;
+
+    features feat;
+    array desc;
+    sift(feat, desc, in, 1, 0.04f, 10.0f, 1.6f, false, 1.0f, 0.05f);
+
+    ASSERT_EQ(2u, feat.getNumFeatures());
+    ASSERT_EQ(dim4(128, 2), desc.dims());
 }
