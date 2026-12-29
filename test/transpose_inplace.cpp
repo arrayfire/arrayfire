@@ -38,7 +38,7 @@ typedef ::testing::Types<float, cfloat, double, cdouble, int, uint, char, schar,
 TYPED_TEST_SUITE(Transpose, TestTypes);
 
 template<typename T>
-void transposeip_test(dim4 dims) {
+void transposeip_test(dim4 dims, bool conjugate = false) {
     SUPPORTED_TYPE_CHECK(T);
 
     af_array inArray  = 0;
@@ -47,8 +47,9 @@ void transposeip_test(dim4 dims) {
     ASSERT_SUCCESS(af_randu(&inArray, dims.ndims(), dims.get(),
                             (af_dtype)dtype_traits<T>::af_type));
 
-    ASSERT_SUCCESS(af_transpose(&outArray, inArray, false));
-    ASSERT_SUCCESS(af_transpose_inplace(inArray, false));
+    ASSERT_SUCCESS(af_transpose(&outArray, inArray, conjugate));
+    ASSERT_SUCCESS(af_eval(outArray));
+    ASSERT_SUCCESS(af_transpose_inplace(inArray, conjugate));
 
     ASSERT_ARRAYS_EQ(inArray, outArray);
 
@@ -68,6 +69,22 @@ INIT_TEST(300, 1, 1);
 INIT_TEST(1000, 1, 1);
 INIT_TEST(100, 2, 1);
 INIT_TEST(25, 2, 2);
+
+TYPED_TEST(Transpose, ConjugateSingleton) {
+    transposeip_test<TypeParam>(dim4(1, 1), true);
+}
+
+TYPED_TEST(Transpose, ConjugateSquare) {
+    transposeip_test<TypeParam>(dim4(2, 2), true);
+}
+
+TYPED_TEST(Transpose, ConjugateBatchedSingleton) {
+    transposeip_test<TypeParam>(dim4(1, 1, 2, 3), true);
+}
+
+TYPED_TEST(Transpose, ConjugateBatchedSquare) {
+    transposeip_test<TypeParam>(dim4(17, 17, 2, 3), true);
+}
 
 ////////////////////////////////////// CPP //////////////////////////////////
 //
