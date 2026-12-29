@@ -498,7 +498,7 @@ __global__ void computeLMedSInliers(Param<unsigned> inliers, CParam<T> H,
         __syncthreads();
     }
 
-    inliers.ptr[bid] = s_inliers[0];
+    if (tid == 0) { inliers.ptr[bid] = s_inliers[0]; }
 }
 
 template<typename T>
