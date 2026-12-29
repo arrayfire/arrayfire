@@ -554,3 +554,46 @@ TEST(IndexedReduce, reduce_jit_array) {
     ASSERT_EQ(val, gold_val);
     ASSERT_EQ(idx, gold_idx);
 }
+
+TEST(IndexedReduce, MaxMinWideMatrixDim1) {
+    // More columns than rows, with the extrema past column rows - 1
+    const float h_in[15] = {1, 2, 3, 9, 1, 4, 0, 3, 2, 2, 8, 5, 5, 0, 7};
+    array in(3, 5, h_in);
+
+    array val, idx;
+    max(val, idx, in, 1);
+    vector<float> max_gold   = {9, 8, 7};
+    vector<unsigned> max_idx = {1, 3, 4};
+    ASSERT_VEC_ARRAY_EQ(max_gold, af::dim4(3), val);
+    ASSERT_VEC_ARRAY_EQ(max_idx, af::dim4(3), idx);
+
+    min(val, idx, in, 1);
+    vector<float> min_gold   = {0, 0, 2};
+    vector<unsigned> min_idx = {2, 4, 2};
+    ASSERT_VEC_ARRAY_EQ(min_gold, af::dim4(3), val);
+    ASSERT_VEC_ARRAY_EQ(min_idx, af::dim4(3), idx);
+}
+
+TEST(IndexedReduce, MaxShortVectorDim2) {
+    const float h_in[] = {0.0f, 2.709f};
+    array in(af::dim4(1, 1, 2), h_in);
+    array val, idx;
+    max(val, idx, in, 2);
+
+    const vector<float> expected_val    = {h_in[1]};
+    const vector<unsigned> expected_idx = {1};
+    ASSERT_VEC_ARRAY_EQ(expected_val, af::dim4(1), val);
+    ASSERT_VEC_ARRAY_EQ(expected_idx, af::dim4(1), idx);
+}
+
+TEST(IndexedReduce, MinBatchedVectorDim2) {
+    const int h_in[] = {14, 2, 14, 3, 14, 1};
+    array in(af::dim4(1, 2, 3), h_in);
+    array val, idx;
+    min(val, idx, in, 2);
+
+    const vector<int> expected_val      = {14, 1};
+    const vector<unsigned> expected_idx = {2, 2};
+    ASSERT_VEC_ARRAY_EQ(expected_val, af::dim4(1, 2), val);
+    ASSERT_VEC_ARRAY_EQ(expected_idx, af::dim4(1, 2), idx);
+}
