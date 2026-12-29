@@ -339,3 +339,17 @@ TEST(GLOH, CPP) {
     delete[] outSize;
     delete[] outDesc;
 }
+
+TEST(GLOH, NoFeaturesInFirstOctave) {
+    UNSUPPORTED_BACKEND(AF_BACKEND_ONEAPI);
+
+    // Keypoints of this image are only found after the first octave
+    array in = sin(range(dim4(32, 32))) + 6.978f;
+
+    features feat;
+    array desc;
+    gloh(feat, desc, in, 1, 0.04f, 10.0f, 1.6f, false, 1.0f, 0.05f);
+
+    ASSERT_EQ(2u, feat.getNumFeatures());
+    ASSERT_EQ(dim4(272, 2), desc.dims());
+}
