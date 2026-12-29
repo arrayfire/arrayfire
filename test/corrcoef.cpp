@@ -91,3 +91,31 @@ TYPED_TEST(CorrelationCoefficient, All) {
     ASSERT_NEAR(::real(currGoldBar[0]), ::real(c), 1.0e-3);
     ASSERT_NEAR(::imag(currGoldBar[0]), ::imag(c), 1.0e-3);
 }
+
+TEST(CorrelationCoefficient, SmallSpreadAroundOffset) {
+    const float x[] = {6.418f, 6.419f, 6.421f};
+    const float y[] = {30.0f, 31.0f, 33.0f};
+    const array a(3, x), b(3, y);
+
+    ASSERT_NEAR(1.0f, corrcoef<float>(a, b), 1.0e-5f);
+    ASSERT_NEAR(-1.0f, corrcoef<float>(a, -b), 1.0e-5f);
+}
+
+TEST(CorrelationCoefficient, ShiftedInputs) {
+    const float x[] = {1.0f, 2.0f, 4.0f, 8.0f};
+    const float y[] = {2.0f, -1.0f, 3.0f, 5.0f};
+    const array a(4, x), b(4, y);
+    const float expected = corrcoef<float>(a, b);
+
+    ASSERT_NEAR(expected, corrcoef<float>(a + 1000.0f, b + 2000.0f), 1.0e-5f);
+}
+
+TEST(CorrelationCoefficient, LargeDoubleOffset) {
+    SUPPORTED_TYPE_CHECK(double);
+
+    const double x[] = {1.0e8 + 1.0, 1.0e8 + 2.0, 1.0e8 + 4.0};
+    const double y[] = {1.0, 2.0, 4.0};
+    const array a(3, x), b(3, y);
+
+    ASSERT_NEAR(1.0, corrcoef<double>(a, b), 1.0e-12);
+}

@@ -14,6 +14,7 @@
 #include <copy.hpp>
 #include <handle.hpp>
 #include <math.hpp>
+#include <mean.hpp>
 #include <reduce.hpp>
 #include <stats.h>
 #include <types.hpp>
@@ -27,8 +28,10 @@ using af::dim4;
 using arrayfire::common::cast;
 using detail::arithOp;
 using detail::Array;
+using detail::createValueArray;
 using detail::getScalar;
 using detail::intl;
+using detail::mean;
 using detail::reduce_all;
 using detail::schar;
 using detail::uchar;
@@ -41,11 +44,11 @@ static To corrcoef(const af_array& X, const af_array& Y) {
     Array<To> xIn = cast<To>(getArray<Ti>(X));
     Array<To> yIn = cast<To>(getArray<Ti>(Y));
 
-    const dim4& dims = xIn.dims();
-    dim_t n          = xIn.elements();
-
-    To xSum = getScalar<To>(reduce_all<af_add_t, To, To>(xIn));
-    To ySum = getScalar<To>(reduce_all<af_add_t, To, To>(yIn));
+    const dim4 dims = xIn.dims();
+    To xMean        = mean<To, To, To>(xIn);
+    To yMean        = mean<To, To, To>(yIn);
+    xIn = arithOp<To, af_sub_t>(xIn, createValueArray<To>(dims, xMean), dims);
+    yIn = arithOp<To, af_sub_t>(yIn, createValueArray<To>(dims, yMean), dims);
 
     Array<To> xSq = arithOp<To, af_mul_t>(xIn, xIn, dims);
     Array<To> ySq = arithOp<To, af_mul_t>(yIn, yIn, dims);
@@ -55,9 +58,7 @@ static To corrcoef(const af_array& X, const af_array& Y) {
     To ySqSum = getScalar<To>(reduce_all<af_add_t, To, To>(ySq));
     To xySum  = getScalar<To>(reduce_all<af_add_t, To, To>(xy));
 
-    To result =
-        (n * xySum - xSum * ySum) / (std::sqrt(n * xSqSum - xSum * xSum) *
-                                     std::sqrt(n * ySqSum - ySum * ySum));
+    To result = xySum / (std::sqrt(xSqSum) * std::sqrt(ySqSum));
 
     return result;
 }
