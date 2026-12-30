@@ -2535,3 +2535,33 @@ TEST(Reduce, SNIPPET_algorithm_func_sum) {
     TEMP_FORMAT_TESTS_allTestByKey(form, anyTrueByKey);
 
 FOREACH_TEMP_FORMAT(TEMP_FORMATS_TESTS)
+
+TEST(ReduceByKey, RejectRowVectorKeys) {
+    const vector<int> kdata   = {35, 35, 36};
+    const vector<float> vdata = {3.015f, 0.f, 3.015f};
+    const array rowKeys(dim4(1, 3), kdata.data());
+    const array rowVals(dim4(1, 3), vdata.data());
+
+    af_array ko = nullptr;
+    af_array vo = nullptr;
+    ASSERT_EQ(AF_ERR_ARG,
+              af_count_by_key(&ko, &vo, rowKeys.get(), rowVals.get(), 1));
+    ASSERT_EQ(AF_ERR_ARG,
+              af_all_true_by_key(&ko, &vo, rowKeys.get(), rowVals.get(), 1));
+    ASSERT_EQ(AF_ERR_ARG,
+              af_any_true_by_key(&ko, &vo, rowKeys.get(), rowVals.get(), 1));
+    ASSERT_EQ(AF_ERR_ARG,
+              af_sum_by_key(&ko, &vo, rowKeys.get(), rowVals.get(), 1));
+    ASSERT_EQ(AF_ERR_ARG,
+              af_min_by_key(&ko, &vo, rowKeys.get(), rowVals.get(), 1));
+    ASSERT_EQ(AF_ERR_ARG,
+              af_max_by_key(&ko, &vo, rowKeys.get(), rowVals.get(), 1));
+    ASSERT_EQ(AF_ERR_ARG,
+              af_product_by_key(&ko, &vo, rowKeys.get(), rowVals.get(), 1));
+
+    // Also reject row-vector keys when dim 0 happens to have length 1.
+    ASSERT_EQ(AF_ERR_ARG,
+              af_count_by_key(&ko, &vo, rowKeys.get(), rowVals.get(), 0));
+    ASSERT_EQ(AF_ERR_ARG,
+              af_sum_by_key(&ko, &vo, rowKeys.get(), rowVals.get(), 0));
+}
