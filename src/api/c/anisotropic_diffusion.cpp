@@ -52,6 +52,8 @@ af_array diffusion(const Array<float>& in, const float dt, const float K,
         float avg =
             getScalar<float>(reduce_all<af_add_t, float, float>(sumd, true, 0));
 
+        if (avg == 0.0f) { break; }
+
         anisotropicDiffusion(out, dt, 1.0f / (cnst * avg), fftype, eq);
     }
 
