@@ -210,7 +210,8 @@ void interp2(global InterpInTy *d_out, KParam out, int ooff,
     int offy[2]   = {0, condY[1] ? 1 : 0};
 
     InterpPosTy xratio = off_x, yratio = off_y;
-    if (method == AF_INTERP_LINEAR_COSINE) {
+    if (method == AF_INTERP_LINEAR_COSINE ||
+        method == AF_INTERP_BILINEAR_COSINE) {
         xratio = (1 - cos(xratio * (InterpPosTy)M_PI)) / 2;
         yratio = (1 - cos(yratio * (InterpPosTy)M_PI)) / 2;
     }

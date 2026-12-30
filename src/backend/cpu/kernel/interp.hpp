@@ -285,7 +285,7 @@ struct Interp2<InT, LocT, 2> {
                 }
             }
             outptr[ooff + n * ostrides[batch_dim]] =
-                bilinearInterpFunc(val, off_x, off_y);
+                bilinearInterpFunc(val, xratio, yratio);
         }
     }
 };

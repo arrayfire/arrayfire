@@ -9,6 +9,7 @@
 
 #include <af/algorithm.h>
 #include <af/arith.h>
+#include <af/constants.h>
 #include <af/data.h>
 #include <af/defines.h>
 #include <af/dim4.hpp>
@@ -21,6 +22,7 @@
 #include <gtest/gtest.h>
 #include <testHelpers.hpp>
 
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -1066,4 +1068,71 @@ TEST_F(Approx2NullArgs, V2UniformNullPos2Array) {
     ASSERT_EQ(AF_ERR_ARG,
               af_approx2_uniform_v2(&this->out, this->in, this->pos1, 0, 0.0,
                                     1.0, 0, 1, 0.0, 1.0, AF_INTERP_LINEAR, 0));
+}
+
+TEST(Approx2, CosineWeights) {
+    auto cosineRef = [](const vector<float>& v, int nx, float x, float y) {
+        const int gx     = static_cast<int>(std::floor(x));
+        const int gy     = static_cast<int>(std::floor(y));
+        const double xr  = (1.0 - std::cos((x - gx) * af::Pi)) / 2.0;
+        const double yr  = (1.0 - std::cos((y - gy) * af::Pi)) / 2.0;
+        const double v00 = v[gx + gy * nx];
+        const double v10 = v[(gx + 1) + gy * nx];
+        const double v01 = v[gx + (gy + 1) * nx];
+        const double v11 = v[(gx + 1) + (gy + 1) * nx];
+        const double top = v00 * (1.0 - xr) + v10 * xr;
+        const double bot = v01 * (1.0 - xr) + v11 * xr;
+        return static_cast<float>(top * (1.0 - yr) + bot * yr);
+    };
+
+    const vector<float> ramp = {1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, 9.f};
+    const vector<float> pos  = {0.25f, 1.25f};
+    const array a(dim4(3, 3), ramp.data());
+    const array q(dim4(2), pos.data());
+    const vector<float> goldRamp = {cosineRef(ramp, 3, 0.25f, 0.25f),
+                                    cosineRef(ramp, 3, 1.25f, 1.25f)};
+
+    const vector<float> gridLine = {50.f, 3.f, 1.f, 8.f, 1.894f, 6.f};
+    const vector<float> px       = {0.f, 1.f};
+    const vector<float> py       = {0.25f, 0.75f};
+    const array gl(dim4(3, 2), gridLine.data());
+    const array apx(dim4(2), px.data());
+    const array apy(dim4(2), py.data());
+    const vector<float> goldLine = {cosineRef(gridLine, 3, 0.f, 0.25f),
+                                    cosineRef(gridLine, 3, 1.f, 0.75f)};
+
+    const vector<float> unitVals = {40.f, 2.f, 0.109f, 10.f};
+    const vector<float> up0      = {0.1f, 0.9f};
+    const vector<float> up1      = {0.3f, 0.7f};
+    const array uv(dim4(2, 2), unitVals.data());
+    const array aup0(dim4(2), up0.data());
+    const array aup1(dim4(2), up1.data());
+    const vector<float> goldUnit = {cosineRef(unitVals, 2, 0.1f, 0.3f),
+                                    cosineRef(unitVals, 2, 0.9f, 0.7f)};
+
+    for (af_interp_type method :
+         {AF_INTERP_LINEAR_COSINE, AF_INTERP_BILINEAR_COSINE}) {
+        const array r1 = approx2(a, q, q, method, -3.f);
+        ASSERT_VEC_ARRAY_NEAR(goldRamp, dim4(2), r1, 1e-4);
+
+        af_array outV2 = nullptr;
+        ASSERT_SUCCESS(af_approx2_v2(&outV2, gl.get(), apx.get(), apy.get(),
+                                     method, -2.f));
+        const array r2(outV2);
+        ASSERT_VEC_ARRAY_NEAR(goldLine, dim4(2), r2, 1e-4);
+
+        af_array outUni = nullptr;
+        ASSERT_SUCCESS(af_approx2_uniform(&outUni, uv.get(), aup0.get(), 0, 0.0,
+                                          1.0, aup1.get(), 1, 0.0, 1.0, method,
+                                          0.109f));
+        const array r3(outUni);
+        ASSERT_VEC_ARRAY_NEAR(goldUnit, dim4(2), r3, 1e-4);
+
+        af_array outUniV2 = nullptr;
+        ASSERT_SUCCESS(af_approx2_uniform_v2(&outUniV2, uv.get(), aup0.get(), 0,
+                                             0.0, 1.0, aup1.get(), 1, 0.0, 1.0,
+                                             method, 0.109f));
+        const array r4(outUniV2);
+        ASSERT_VEC_ARRAY_NEAR(goldUnit, dim4(2), r4, 1e-4);
+    }
 }
