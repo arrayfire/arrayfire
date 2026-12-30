@@ -2535,3 +2535,27 @@ TEST(Reduce, SNIPPET_algorithm_func_sum) {
     TEMP_FORMAT_TESTS_allTestByKey(form, anyTrueByKey);
 
 FOREACH_TEMP_FORMAT(TEMP_FORMATS_TESTS)
+
+TEST(Reduce, MinUnsignedHighBit) {
+    {
+        const vector<uchar> v = {200, 210, 220};
+        const array in(dim4(3), v.data());
+        ASSERT_EQ(static_cast<uchar>(200), af::min(in, 0).scalar<uchar>());
+    }
+    {
+        const vector<ushort> v = {40000, 50000, 60000};
+        const array in(dim4(3), v.data());
+        ASSERT_EQ(static_cast<ushort>(40000), af::min(in, 0).scalar<ushort>());
+    }
+    {
+        const vector<uint> v = {3000000000u, 3100000000u, 3200000000u};
+        const array in(dim4(3), v.data());
+        ASSERT_EQ(3000000000u, af::min(in, 0).scalar<uint>());
+    }
+    {
+        const uintl hi        = (uintl(1) << 63) + 1000;
+        const vector<uintl> v = {hi, hi + 1000, hi + 2000};
+        const array in(dim4(3), v.data());
+        ASSERT_EQ(hi, af::min(in, 0).scalar<uintl>());
+    }
+}

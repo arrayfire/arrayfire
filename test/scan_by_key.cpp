@@ -15,6 +15,7 @@
 #include <af/dim4.hpp>
 #include <af/traits.hpp>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -263,3 +264,27 @@ TEST(ScanByKey, FixOverflowWrite) {
     TEST_TEMP_FORMAT(form, 3)
 
 FOREACH_TEMP_FORMAT(TEST_TEMP_FORMATS)
+
+TEST(ScanByKey, ExclusiveMinUnsignedIdentity) {
+    UNSUPPORTED_BACKEND(AF_BACKEND_ONEAPI);
+    const vector<int> keys = {7, 7, 8, 8};
+    const array k(dim4(4), keys.data());
+
+    {
+        const uint max32       = std::numeric_limits<uint>::max();
+        const vector<uint> v   = {27u, 4u, 0x90000000u, 3u};
+        const vector<uint> exp = {max32, 27u, max32, 0x90000000u};
+        const array out =
+            af::scanByKey(k, array(dim4(4), v.data()), 0, AF_BINARY_MIN, false);
+        ASSERT_VEC_ARRAY_EQ(exp, dim4(4), out);
+    }
+    {
+        const uintl max64       = std::numeric_limits<uintl>::max();
+        const uintl hi64        = (uintl(1) << 63) + 5;
+        const vector<uintl> v   = {27, 4, hi64, 3};
+        const vector<uintl> exp = {max64, 27, max64, hi64};
+        const array out =
+            af::scanByKey(k, array(dim4(4), v.data()), 0, AF_BINARY_MIN, false);
+        ASSERT_VEC_ARRAY_EQ(exp, dim4(4), out);
+    }
+}
