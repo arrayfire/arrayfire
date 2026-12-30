@@ -638,3 +638,39 @@ TEST(FFTConvolve2, Interleaved2) {
         ASSERT_EQ(max<double>(abs(c_ii - d)) < 1E-5, true);
     }
 }
+
+TEST(FFTConvolve, ShortSignalLongerFilter) {
+    {
+        const vector<int> s    = {21};
+        const vector<int> f    = {-2, 2, -2};
+        const vector<int> gold = {-42, 42, -42};
+        array out = fftConvolve1(array(1, s.data()), array(3, f.data()),
+                                 AF_CONV_EXPAND);
+        ASSERT_VEC_ARRAY_EQ(gold, dim4(3), out);
+    }
+    {
+        const vector<float> s    = {0.35938f};
+        const vector<float> f    = {-1.f, 1.f};
+        const vector<float> gold = {0.35938f};
+        array out = fftConvolve1(array(1, s.data()), array(2, f.data()),
+                                 AF_CONV_DEFAULT);
+        ASSERT_VEC_ARRAY_NEAR(gold, dim4(1), out, 1e-5);
+    }
+    {
+        const vector<float> s    = {12.f};
+        const vector<float> f    = {-1.f, 2.f, -3.f};
+        const vector<float> gold = {-12.f, 24.f, -36.f};
+        array out                = fftConvolve2(array(dim4(1, 1), s.data()),
+                                                array(dim4(3, 1), f.data()), AF_CONV_EXPAND);
+        ASSERT_VEC_ARRAY_NEAR(gold, dim4(3), out, 1e-4);
+    }
+    {
+        const vector<float> s    = {5.f};
+        const vector<float> f    = {1.f, -2.f, 3.f};
+        const vector<float> gold = {5.f, -10.f, 15.f};
+        array out =
+            fftConvolve3(array(dim4(1, 1, 1), s.data()),
+                         array(dim4(3, 1, 1), f.data()), AF_CONV_EXPAND);
+        ASSERT_VEC_ARRAY_NEAR(gold, dim4(3), out, 1e-4);
+    }
+}
