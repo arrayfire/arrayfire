@@ -26,8 +26,8 @@ kernel void diagExtractKernel(global T *oData, KParam oInfo,
         return;
     }
 
-    int i_off =
-        (num > 0) ? (num * iInfo.strides[1] + idx) : (idx - num) + iInfo.offset;
+    int i_off = iInfo.offset +
+                ((num > 0) ? (num * iInfo.strides[1] + idx) : (idx - num));
 
     const global T *iptr =
         iData + idz * iInfo.strides[2] + idw * iInfo.strides[3] + i_off;

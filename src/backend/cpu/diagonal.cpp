@@ -41,7 +41,8 @@ Array<T> diagCreate(const Array<T> &in, const int num) {
 template<typename T>
 Array<T> diagExtract(const Array<T> &in, const int num) {
     const dim4 &idims = in.dims();
-    dim_t size        = min(idims[0], idims[1]) - abs(num);
+    dim_t size        = (num > 0) ? min(idims[0], idims[1] - num)
+                                  : min(idims[0] + num, idims[1]);
     Array<T> out      = createEmptyArray<T>(dim4(size, 1, idims[2], idims[3]));
 
     getQueue().enqueue(kernel::diagExtract<T>, out, in, num);
