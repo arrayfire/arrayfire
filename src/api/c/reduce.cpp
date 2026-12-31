@@ -133,7 +133,8 @@ static af_err reduce_by_key_type(af_array *keys_out, af_array *vals_out,
         af_dtype type            = in_info.getType();
 
         ARG_ASSERT(2, kinfo.isVector());
-        ARG_ASSERT(2, in_info.dims()[dim] == kinfo.elements());
+        ARG_ASSERT(2, kinfo.ndims() <= 1);
+        ARG_ASSERT(2, in_info.dims()[dim] == kinfo.dims()[0]);
 
         switch (type) {
             case f32:
@@ -240,6 +241,7 @@ static af_err reduce_by_key_common(af_array *keys_out, af_array *vals_out,
         af_dtype type            = in_info.getType();
 
         ARG_ASSERT(2, kinfo.isVector());
+        ARG_ASSERT(2, kinfo.ndims() <= 1);
         ARG_ASSERT(2, in_info.dims()[dim] == kinfo.dims()[0]);
 
         switch (type) {
@@ -391,6 +393,7 @@ static af_err reduce_promote_by_key(af_array *keys_out, af_array *vals_out,
         af_dtype type            = in_info.getType();
 
         ARG_ASSERT(2, kinfo.isVector());
+        ARG_ASSERT(2, kinfo.ndims() <= 1);
         ARG_ASSERT(2, in_info.dims()[dim] == kinfo.dims()[0]);
 
         switch (type) {
