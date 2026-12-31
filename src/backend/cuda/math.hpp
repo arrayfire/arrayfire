@@ -164,11 +164,20 @@ inline T minval() {
 #else
 template<typename T>
 inline __device__ T maxval() {
-    return 1u << (8 * sizeof(T) - 1);
+    return static_cast<T>(~static_cast<T>(0));
 }
 template<typename T>
 inline __device__ T minval() {
     return scalar<T>(0);
+}
+
+template<>
+inline __device__ uint maxval<uint>() {
+    return 0xffffffffu;
+}
+template<>
+inline __device__ uchar maxval<uchar>() {
+    return 0xff;
 }
 
 template<>
@@ -189,7 +198,7 @@ inline __device__ intl minval<intl>() {
 }
 template<>
 inline __device__ uintl maxval<uintl>() {
-    return 1ULL << (8 * sizeof(uintl) - 1);
+    return 0xffffffffffffffffULL;
 }
 template<>
 inline __device__ schar maxval<schar>() {
@@ -233,7 +242,7 @@ inline __device__ short minval<short>() {
 }
 template<>
 inline __device__ ushort maxval<ushort>() {
-    return ((ushort)1) << (8 * sizeof(ushort) - 1);
+    return 0xffff;
 }
 template<>
 inline __device__ common::half maxval<common::half>() {
