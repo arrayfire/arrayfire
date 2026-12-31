@@ -25,22 +25,21 @@ namespace arrayfire {
 namespace cuda {
 
 template<typename T>
-dim4 calcPackedSize(Array<T> const& i1, Array<T> const& i2, const int rank) {
-    const dim4& i1d = i1.dims();
-    const dim4& i2d = i2.dims();
+dim4 calcPackedSize(Array<T> const& signal, Array<T> const& filter,
+                    Array<T> const& batchSrc, const int rank) {
+    const dim4& sd = signal.dims();
+    const dim4& fd = filter.dims();
+    const dim4& bd = batchSrc.dims();
 
     dim_t pd[AF_MAX_DIMS] = {1, 1, 1, 1};
 
-    dim_t max_d0 = (i1d[0] > i2d[0]) ? i1d[0] : i2d[0];
-    dim_t min_d0 = (i1d[0] < i2d[0]) ? i1d[0] : i2d[0];
-    pd[0]        = nextpow2(static_cast<unsigned>(
-        static_cast<int>(ceil(max_d0 / 2.f)) + min_d0 - 1));
+    pd[0] = nextpow2(static_cast<unsigned>(divup(sd[0], 2) + fd[0] - 1));
 
     for (int k = 1; k < AF_MAX_DIMS; k++) {
         if (k < rank) {
-            pd[k] = nextpow2(static_cast<unsigned>(i1d[k] + i2d[k] - 1));
+            pd[k] = nextpow2(static_cast<unsigned>(sd[k] + fd[k] - 1));
         } else {
-            pd[k] = i1d[k];
+            pd[k] = bd[k];
         }
     }
 
@@ -76,8 +75,8 @@ Array<T> fftconvolve(Array<T> const& signal, Array<T> const& filter,
         }
     }
 
-    const dim4 spDims       = calcPackedSize<T>(signal, filter, rank);
-    const dim4 fpDims       = calcPackedSize<T>(filter, signal, rank);
+    const dim4 spDims       = calcPackedSize<T>(signal, filter, signal, rank);
+    const dim4 fpDims       = calcPackedSize<T>(signal, filter, filter, rank);
     Array<cT> signal_packed = createEmptyArray<cT>(spDims);
     Array<cT> filter_packed = createEmptyArray<cT>(fpDims);
 
