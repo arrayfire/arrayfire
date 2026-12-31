@@ -191,3 +191,17 @@ TEST(AnisotropicDiffusion, CurvatureInvalidInputArray) {
         array out = anisotropicDiffusion(randu(100), 0.125f, 0.2f, 10);
     } catch (exception &exp) { ASSERT_EQ(AF_ERR_SIZE, exp.err()); }
 }
+
+TEST(AnisotropicDiffusion, ConstantImagePreserved) {
+    UNSUPPORTED_BACKEND(AF_BACKEND_ONEAPI);
+    for (dim_t n : {dim_t(2), dim_t(3)}) {
+        const array in = af::constant(4.073f, n, n, f32);
+        for (af_flux_function flux : {AF_FLUX_EXPONENTIAL, AF_FLUX_QUADRATIC}) {
+            for (af_diffusion_eq eq : {AF_DIFFUSION_GRAD, AF_DIFFUSION_MCDE}) {
+                const array out =
+                    anisotropicDiffusion(in, 0.05f, 3.0f, 2, flux, eq);
+                ASSERT_ARRAYS_EQ(in, out);
+            }
+        }
+    }
+}
